@@ -320,7 +320,7 @@ class Panel(Gtk.ApplicationWindow):
             lb.add_css_class(state)
         lb.set_tooltip_text(tip or None)
 
-    def apply(self, tid: str):
+    def apply(self, tid: str, each_home: bool = False):
         if self.busy:
             return
         self.busy = True
@@ -330,7 +330,8 @@ class Panel(Gtk.ApplicationWindow):
         for h in self.host_labels:
             self.set_host(h, "busy" if h in targets else None)
         self.status.set_label(f"applying {card.theme.name}…")
-        args = [str(HERE / "pattern"), "set", tid, "-q"] + (["--all"] if self.all_machines else [])
+        args = ([str(HERE / "pattern"), "home", "-q"] if each_home else [str(HERE / "pattern"), "set", tid, "-q"])
+        args += ["--all"] if self.all_machines else []
 
         def work():
             p = subprocess.run(args, capture_output=True, text=True)
@@ -373,7 +374,7 @@ class Panel(Gtk.ApplicationWindow):
     def home(self):
         home = self.cfg.get("home")
         if home in self.cards:
-            self.apply(home)
+            self.apply(home, each_home=True)
 
     def on_key(self, _c, keyval, _code, state):
         if state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK):

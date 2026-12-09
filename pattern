@@ -9,7 +9,8 @@ renders your own templates, recolors the wallpaper and reloads what is running.
   pattern current                 active theme id
   pattern set THEME [--all | --hosts a,b] [--no-wallpaper] [-q]
   pattern random [--all]          any theme but the active one
-  pattern home [--all]            back to this machine's own theme (config: home)
+  pattern home [--all]            back to this machine's own theme (config: home); with --all
+                                  every machine goes back to its own
   pattern panel                   the picker window (GTK4; falls back to rofi)
   pattern rofi                    the picker as a rofi menu
   pattern render                  re-apply the active theme (after editing a template)
@@ -825,7 +826,8 @@ def apply(theme: Theme, wallpaper: bool = True, quiet: bool = False) -> list[str
     return msgs
 
 
-def remote(theme_id: str, hosts: list[str], cfg: dict) -> dict[str, str]:
+def remote(theme_id: str | None, hosts: list[str], cfg: dict) -> dict[str, str]:
+    """theme_id None = each host goes back to its own home theme"""
     table = cfg.get("hosts", {})
     me = cfg.get("machine")
 
@@ -834,7 +836,8 @@ def remote(theme_id: str, hosts: list[str], cfg: dict) -> dict[str, str]:
             return h, "here"
         alias = table.get(h, h)
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", alias,
-               f"~/.local/bin/pattern set {shlex.quote(theme_id)} -q --local"]
+               f"~/.local/bin/pattern set {shlex.quote(theme_id)} -q --local" if theme_id
+               else "~/.local/bin/pattern home -q --local"]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
             return h, "ok" if p.returncode == 0 else (p.stderr.strip().splitlines() or ["failed"])[-1][:100]
@@ -1109,7 +1112,7 @@ def notify(msg: str, env: dict | None = None) -> None:
                        env=env or session_env(), capture_output=True)
 
 
-def cmd_set(tid: str, args: list[str]) -> int:
+def cmd_set(tid: str, args: list[str], each_home: bool = False) -> int:
     cfg = load_config()
     theme = load_theme(tid)
     quiet = "-q" in args
@@ -1123,7 +1126,7 @@ def cmd_set(tid: str, args: list[str]) -> int:
         print(f"{theme.name}: applied here" + (f" ({len(msgs)} warnings)" if msgs else ""))
     others = [h for h in hosts if h != cfg.get("machine")]
     if others:
-        res = remote(theme.id, others, cfg)
+        res = remote(None if each_home else theme.id, others, cfg)
         for h, r in res.items():
             print(f"{h}: {r}")
         return 0 if all(r in ("ok", "here") for r in res.values()) else 1
@@ -1161,7 +1164,7 @@ def main(argv: list[str]) -> int:
         home = load_config().get("home")
         if not home:
             raise SystemExit("pattern: set `home = \"<theme>\"` in ~/.config/pattern/config.toml")
-        return cmd_set(home, rest)
+        return cmd_set(home, rest, each_home=True)
     if cmd == "render":
         cur = current_id() or load_config().get("home")
         if not cur:
