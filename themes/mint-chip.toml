@@ -1,0 +1,16 @@
+name = "Mint Chip"
+blurb = "dark chocolate, peppermint and strawberry"
+order = 20
+[colors]
+bg = "#120e0c"
+panel = "#1b1512"
+line = "#362a24"
+fg = "#efe4db"
+subtext = "#c0b1a5"
+dim = "#816f63"
+accent = "#7fe4b6"
+accent2 = "#f4a3b8"
+deep = "#36bd87"
+alert = "#ef5f67"
+ok = "#7fe4b6"
+on_accent = "#120e0c"

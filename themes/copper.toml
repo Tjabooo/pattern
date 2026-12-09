@@ -1,0 +1,16 @@
+name = "Copper"
+blurb = "verdigris and polished copper on dark iron"
+order = 18
+[colors]
+bg = "#0d1110"
+panel = "#141a18"
+line = "#28332f"
+fg = "#dde3dc"
+subtext = "#a9b4ad"
+dim = "#687670"
+accent = "#4fc0a9"
+accent2 = "#dc9461"
+deep = "#2a8f7d"
+alert = "#e0605a"
+ok = "#8fcf86"
+on_accent = "#0d1110"

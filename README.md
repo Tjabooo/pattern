@@ -1,0 +1,96 @@
+# pattern
+
+[![CI](https://github.com/Tjabooo/pattern/actions/workflows/ci.yml/badge.svg)](https://github.com/Tjabooo/pattern/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Tjabooo/pattern?include_prereleases&sort=semver)](https://github.com/Tjabooo/pattern/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+One palette, the whole desktop: a colour-scheme switcher for Hyprland rices, with a panel to pick from.
+
+![the panel](docs/panel.png)
+
+Pick a theme and pattern rewrites the palette in every format your desktop reads, recolours your
+wallpaper to match, and reloads what is running: Hyprland borders, Waybar, eww widgets, rofi, dunst,
+hyprlock, Alacritty/kitty, GTK/libadwaita apps, and any config file you turn into a template. It can
+switch several machines at once over SSH.
+
+## Features
+
+- **17 themes**: Ember, Neon, Dogma, Pattern Blue, SEELE, Unit-01, Sakura, Matcha, Abyss, Glacier,
+  Tokyo-3, Copper, Coral, Mint Chip, Merlot, Graphite and Paper (light). A theme is a small TOML
+  file; drop your own in `~/.config/pattern/themes/`.
+- **The panel** (`pattern panel`, GTK4): every theme drawn as a mini desktop, click to apply, the
+  panel recolours itself with everything else. Falls back to a rofi menu with swatches when GTK4
+  for Python is missing (`pattern rofi`).
+- **Live switching**: Hyprland via `hyprctl eval` (no reload), Waybar `SIGUSR2`, `eww reload`,
+  `dunstctl reload`, kitty `SIGUSR1`, Alacritty's own file watch, swaybg/hyprpaper swap without a flash.
+- **Wallpaper recolour**: a luminance gradient map turns any picture into the theme's colours
+  (warm parts follow the accent, cool parts the second accent). Hand-made pictures can be pinned per theme.
+- **`pattern adopt`** turns any config into a template. Exact palette colours become `{{accent}}`;
+  hand-tuned shades become a mix of two palette colours (`{{mix(accent,white,0.2)}}`), so a lighter
+  orange in an orange theme becomes a lighter blue in a blue one. `--inline css|scss` rewrites GTK
+  CSS / SCSS in place as `@accent`, `mix()` and `alpha()` over an imported palette instead.
+- **Several machines**: `pattern set THEME --all` (or ALL MACHINES in the panel) applies it on every
+  host in `[hosts]` over SSH.
+- Python 3.11+ standard library only. Optional: PyGObject + GTK4 (panel), numpy + Pillow (recolour).
+
+## Install
+
+```sh
+git clone https://github.com/Tjabooo/pattern && cd pattern && ./install.sh
+```
+
+Arch: `pacman -S python-gobject gtk4 python-numpy python-pillow` for the panel and recolouring.
+
+## Usage
+
+```sh
+pattern panel                 # the picker (bind it: SUPER+ALT+P)
+pattern list                  # themes, * = active
+pattern set abyss             # apply here
+pattern set abyss --all       # apply on every machine in [hosts]
+pattern random | pattern home # any other theme | back to your own
+pattern adopt ~/.config/cava/config          # make a template out of a config
+pattern adopt ~/.config/myapp/style.css --inline css
+```
+
+## Hooking a config up
+
+pattern writes the palette to `~/.config/pattern/current/` on every switch. Import it:
+
+| Program | Line |
+| --- | --- |
+| GTK CSS (Waybar, apps) | `@import url("../pattern/current/colors.css");` then use `@accent`, `@bg`, ... |
+| GTK3/4 / libadwaita | `@import url("../pattern/current/gtk.css");` in `~/.config/gtk-{3,4}.0/gtk.css` |
+| eww / SCSS | `@import "../../pattern/current/colors";` then `$accent`, `$bg`, ... |
+| rofi | `@import "~/.config/pattern/current/colors.rasi"` |
+| Hyprland (Lua) | `pcall(dofile, os.getenv("HOME") .. "/.config/pattern/current/hyprland.lua")` at the end |
+| hyprlock | `source = ~/.config/pattern/current/hyprlock-vars.conf` (`$pt_accent`, ...) or a template |
+| Alacritty | `[general] import = ["~/.config/pattern/current/alacritty.toml"]` |
+| kitty | `include ~/.config/pattern/current/kitty.conf` |
+| shell / scripts | `. ~/.config/pattern/current/colors.sh` or read `palette.json` |
+| dunst | template rendered to `~/.config/dunst/dunstrc.d/90-pattern.conf` |
+
+Everything else: `pattern adopt FILE` and it is re-rendered on each switch.
+`contrib/migrate-deck-rice.py` does all of the above in one go for a Waybar + rofi + eww + hyprlock + dunst rice.
+
+## Configuration
+
+`~/.config/pattern/config.toml`; every key is optional. See [examples/config.toml](examples/config.toml).
+
+## Themes
+
+Tokens: `bg panel raised line fg subtext dim faint accent accent2 deep soft alert ok warn info on_accent shadow`,
+plus 16 terminal colours (`[term]`, derived from the palette when left out). Only
+`bg panel line fg dim accent accent2` are required; `light = true` marks a light theme.
+
+Template syntax: `{{token}}` → `#rrggbb`; formats `.hex` (`rrggbb`), `.upper`, `.rgb` (`r, g, b`),
+`.rgba:0.5`, `.hypr:ff` (`rgba(rrggbbff)`), `.hexa:cc`, `.hsl`, `.hsla:0.2`; `{{mix(a,b,0.3)}}` mixes
+two tokens (`white` and `black` included).
+
+## How it works
+
+`pattern set` loads the theme, derives missing colours, writes ~14 palette formats plus your
+templates atomically, points `current/wallpaper.png` and `lock.png` at the recoloured (cached)
+pictures, then runs the reloads. From SSH or a systemd unit it finds the Hyprland and Wayland sockets itself.
+
+## License
+
+MIT

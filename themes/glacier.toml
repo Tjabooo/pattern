@@ -1,0 +1,17 @@
+name = "Glacier"
+blurb = "slate ice, frost blue and aurora green"
+order = 16
+[colors]
+bg = "#0d1218"
+panel = "#141b23"
+line = "#263240"
+fg = "#dde6ee"
+subtext = "#a6b4c2"
+dim = "#66778a"
+accent = "#8dc9ee"
+accent2 = "#94e8b9"
+deep = "#4a8fc2"
+alert = "#ec6a76"
+ok = "#94e8b9"
+info = "#8dc9ee"
+on_accent = "#0d1218"

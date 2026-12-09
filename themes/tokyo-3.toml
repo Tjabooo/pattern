@@ -1,0 +1,17 @@
+name = "Tokyo-3"
+blurb = "fortress city at night: sodium yellow and signal teal"
+order = 17
+[colors]
+bg = "#0a0c12"
+panel = "#12151e"
+line = "#252a38"
+fg = "#e8e4d8"
+subtext = "#aca99b"
+dim = "#6d6d79"
+accent = "#ffd034"
+accent2 = "#25c7b6"
+deep = "#e0a200"
+alert = "#ff4d5e"
+ok = "#7ad67a"
+info = "#25c7b6"
+on_accent = "#0a0c12"

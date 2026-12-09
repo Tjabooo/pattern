@@ -1,0 +1,416 @@
+#!/usr/bin/python3
+"""pattern panel: pick a colour scheme, see it everywhere. GTK4, opened by `pattern panel`.
+
+Click (or Enter) applies a theme; the panel recolours itself with the rest of the desktop.
+Keys: arrows move, Enter applies, A toggles all machines, R shuffles, H goes home, Esc closes.
+Running it again while it is open closes it (bind it to a key as a toggle).
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import math
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+HERE = Path(os.path.realpath(__file__)).parent
+_loader = importlib.machinery.SourceFileLoader("pattern_core", str(HERE / "pattern"))
+_spec = importlib.util.spec_from_loader("pattern_core", _loader)
+P = importlib.util.module_from_spec(_spec)
+_loader.exec_module(P)
+
+APP_ID = "dev.tjabo.pattern"
+CARD_W, CARD_H = 236, 128
+
+PANEL_CSS = """
+window.pattern { background-color: @bg; color: @fg; border-top: 3px solid @accent; }
+.pattern * { font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace; border-radius: 0; box-shadow: none; }
+.pattern .head { padding: 16px 20px 12px 20px; border-bottom: 1px solid @line; }
+.pattern .brand { font-size: 22px; font-weight: 900; color: @accent; }
+.pattern .tag { font-size: 10px; font-weight: 700; color: @dim; }
+.pattern .now { font-size: 11px; font-weight: 800; color: @on-accent; background-color: @accent; padding: 3px 8px; }
+.pattern .now-name { font-size: 15px; font-weight: 800; color: @fg; }
+.pattern flowbox { padding: 14px 14px 6px 14px; }
+.pattern flowboxchild { padding: 0; margin: 0; background: none; outline: none; }
+.pattern .card { background-color: @panel; border: 1px solid @line; border-left: 3px solid @line; padding: 8px 8px 9px 8px; }
+.pattern flowboxchild:hover .card { border-left-color: @accent2; background-color: @raised; }
+.pattern flowboxchild:focus-visible .card, .pattern flowboxchild:selected .card { border-color: @accent2; border-left-color: @accent2; }
+.pattern .card.active { border-color: @accent; border-left-color: @accent; }
+.pattern .card .name { font-size: 12px; font-weight: 800; color: @fg; }
+.pattern .card .blurb { font-size: 10px; color: @dim; }
+.pattern .card .badge { font-size: 9px; font-weight: 800; color: @on-accent; background-color: @accent; padding: 1px 5px; }
+.pattern .card .busy { font-size: 9px; font-weight: 800; color: @accent2; }
+.pattern .foot { padding: 10px 20px 12px 20px; border-top: 1px solid @line; background-color: @panel; }
+.pattern .foot .label { font-size: 10px; font-weight: 800; color: @dim; }
+.pattern button { background: @bg; color: @subtext; border: 1px solid @line; padding: 4px 10px; font-size: 11px; font-weight: 700; min-height: 0; }
+.pattern button:hover { color: @fg; border-color: @accent2; }
+.pattern button.on, .pattern togglebutton:checked, .pattern button:checked { background: @accent; color: @on-accent; border-color: @accent; }
+.pattern .host { font-size: 11px; font-weight: 700; color: @dim; padding: 0 4px; }
+.pattern .host.ok { color: @ok; }
+.pattern .host.bad { color: @alert; }
+.pattern .host.busy { color: @accent2; }
+.pattern .status { font-size: 11px; color: @subtext; }
+.pattern scrollbar slider { background-color: @line; min-width: 4px; }
+"""
+
+
+class Card(Gtk.FlowBoxChild):
+    def __init__(self, theme):
+        super().__init__()
+        self.theme = theme
+        self.set_focusable(True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.add_css_class("card")
+        self.box = box
+        da = Gtk.DrawingArea()
+        da.set_content_width(CARD_W)
+        da.set_content_height(CARD_H)
+        da.set_draw_func(self.draw)
+        box.append(da)
+        row = Gtk.Box(spacing=6)
+        name = Gtk.Label(label=theme.name.upper(), xalign=0, hexpand=True)
+        name.add_css_class("name")
+        row.append(name)
+        self.badge = Gtk.Label(label="ACTIVE")
+        self.badge.add_css_class("badge")
+        self.badge.set_visible(False)
+        row.append(self.badge)
+        self.busy = Gtk.Label(label="APPLYING")
+        self.busy.add_css_class("busy")
+        self.busy.set_visible(False)
+        row.append(self.busy)
+        box.append(row)
+        blurb = Gtk.Label(label=theme.blurb, xalign=0, wrap=True, max_width_chars=34)
+        blurb.set_lines(2)
+        blurb.add_css_class("blurb")
+        box.append(blurb)
+        self.set_child(box)
+        self.set_tooltip_text(f"{theme.name} ({theme.id})")
+
+    def set_active(self, on: bool):
+        self.badge.set_visible(on)
+        (self.box.add_css_class if on else self.box.remove_css_class)("active")
+
+    # a tiny desktop in the theme: wallpaper glow, bar, a focused and an idle window, a toast
+    def draw(self, _da, cr, w, h):
+        c = self.theme.c
+        term = self.theme.term
+
+        def rgb(hexc, a=1.0):
+            r, g, b = P.hx(hexc)
+            cr.set_source_rgba(r / 255, g / 255, b / 255, a)
+
+        def rect(x, y, ww, hh, col, a=1.0):
+            rgb(col, a)
+            cr.rectangle(x, y, ww, hh)
+            cr.fill()
+
+        rect(0, 0, w, h, c["bg"])
+        # wallpaper glow
+        import cairo
+        g = cairo.RadialGradient(w * 0.82, h * 1.05, 4, w * 0.82, h * 1.05, w * 0.75)
+        for stop, col, a in ((0, c["accent"], 0.55), (0.35, c["deep"], 0.28), (1, c["bg"], 0.0)):
+            r, gg, b = P.hx(col)
+            g.add_color_stop_rgba(stop, r / 255, gg / 255, b / 255, a)
+        cr.set_source(g)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+        g2 = cairo.RadialGradient(w * 0.1, h * 0.2, 2, w * 0.1, h * 0.2, w * 0.45)
+        r, gg, b = P.hx(c["accent2"])
+        g2.add_color_stop_rgba(0, r / 255, gg / 255, b / 255, 0.16)
+        g2.add_color_stop_rgba(1, r / 255, gg / 255, b / 255, 0)
+        cr.set_source(g2)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+
+        # bar
+        rect(5, 5, w - 10, 13, c["bg"], 0.95)
+        rect(5, 5, w - 10, 2, c["accent"])
+        rect(9, 10, 8, 5, c["accent"])
+        for i, col in enumerate((c["accent2"], c["dim"], c["dim"], c["dim"])):
+            rect(21 + i * 7, 11, 4, 4, col)
+        rect(w / 2 - 14, 11, 28, 3, c["fg"])
+        rect(w - 44, 11, 14, 3, c["subtext"])
+        rect(w - 26, 10, 16, 5, c["accent2"])
+
+        # focused window (terminal)
+        x, y, ww, hh = 9, 24, w * 0.58, h - 31
+        rect(x, y, ww, hh, c["bg"], 0.96)
+        rgb(c["accent"])
+        cr.set_line_width(1.5)
+        cr.rectangle(x + 0.75, y + 0.75, ww - 1.5, hh - 1.5)
+        cr.stroke()
+        tx = x + 7
+        rect(tx, y + 7, 6, 3, c["accent"])
+        rect(tx + 9, y + 7, ww * 0.42, 3, c["fg"])
+        rect(tx, y + 14, ww * 0.6, 3, c["subtext"])
+        rect(tx, y + 21, ww * 0.25, 3, c["accent2"])
+        rect(tx + ww * 0.28, y + 21, ww * 0.3, 3, c["dim"])
+        rect(tx, y + 28, ww * 0.48, 3, c["fg"])
+        sw = (ww - 14) / 8
+        for i in range(8):
+            rect(tx + i * sw, y + hh - 17, sw - 1.5, 4, term[i + 8])
+            rect(tx + i * sw, y + hh - 12, sw - 1.5, 5, term[i])
+        rect(tx, y + hh - 26, 5, 5, c["accent"])  # cursor
+
+        # idle window (panel)
+        x2, y2, w2, h2 = w * 0.58 + 15, 24, w - (w * 0.58 + 15) - 9, (h - 31) * 0.52
+        rect(x2, y2, w2, h2, c["panel"], 0.96)
+        rgb(c["line"])
+        cr.set_line_width(1)
+        cr.rectangle(x2 + 0.5, y2 + 0.5, w2 - 1, h2 - 1)
+        cr.stroke()
+        rect(x2, y2, w2, 2, c["accent"])
+        rect(x2 + 6, y2 + 7, w2 * 0.35, 3, c["accent2"])
+        rect(x2 + 6, y2 + 14, w2 * 0.7, 2, c["subtext"])
+        rect(x2 + 6, y2 + 19, w2 * 0.55, 2, c["dim"])
+        # progress track
+        rect(x2 + 6, y2 + h2 - 9, w2 - 12, 3, c["line"])
+        rect(x2 + 6, y2 + h2 - 9, (w2 - 12) * 0.62, 3, c["accent"])
+
+        # notification toast
+        x3, y3, w3, h3 = x2, y2 + h2 + 6, w2, h - 7 - (y2 + h2 + 6)
+        rect(x3, y3, w3, h3, c["bg"], 0.95)
+        rgb(c["accent"])
+        cr.rectangle(x3 + 0.5, y3 + 0.5, w3 - 1, h3 - 1)
+        cr.stroke()
+        rect(x3 + 6, y3 + 6, w3 * 0.3, 3, c["accent"])
+        rect(x3 + 6, y3 + 12, w3 * 0.75, 3, c["fg"])
+        if h3 > 26:
+            rect(x3 + 6, y3 + 18, w3 * 0.5, 2, c["subtext"])
+        # status dots: ok / alert
+        for i, col in enumerate((c["ok"], c["warn"], c["alert"])):
+            rgb(col)
+            cr.arc(x3 + w3 - 8 - i * 7, y3 + 7.5, 2.2, 0, 2 * math.pi)
+            cr.fill()
+
+
+class Panel(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Pattern")
+        self.add_css_class("pattern")
+        self.set_default_size(1062, 720)
+        self.cfg = P.load_config()
+        self.hosts = list(self.cfg.get("hosts", {}).keys())
+        self.machine = self.cfg.get("machine") or os.uname().nodename
+        self.all_machines = False
+        self.busy = False
+        self.cards: dict[str, Card] = {}
+
+        self.css_colors = Gtk.CssProvider()
+        self.css_panel = Gtk.CssProvider()
+        self.css_panel.load_from_string(PANEL_CSS)
+        disp = Gdk.Display.get_default()
+        Gtk.StyleContext.add_provider_for_display(disp, self.css_colors, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gtk.StyleContext.add_provider_for_display(disp, self.css_panel, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self.load_colors()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_child(root)
+
+        head = Gtk.Box(spacing=14)
+        head.add_css_class("head")
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        brand = Gtk.Label(label="PATTERN", xalign=0)
+        brand.add_css_class("brand")
+        left.append(brand)
+        self.sub = Gtk.Label(xalign=0)
+        self.sub.add_css_class("tag")
+        left.append(self.sub)
+        head.append(left)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        now = Gtk.Label(label="NOW", xalign=1, halign=Gtk.Align.END)
+        now.add_css_class("now")
+        right.append(now)
+        self.now_name = Gtk.Label(xalign=1)
+        self.now_name.add_css_class("now-name")
+        right.append(self.now_name)
+        head.append(right)
+        root.append(head)
+
+        self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.SINGLE, homogeneous=True,
+                                max_children_per_line=6, min_children_per_line=2,
+                                row_spacing=12, column_spacing=12, valign=Gtk.Align.START)
+        self.flow.set_activate_on_single_click(True)
+        self.flow.connect("child-activated", lambda _f, ch: self.apply(ch.theme.id))
+        for t in P.all_themes():
+            card = Card(t)
+            self.cards[t.id] = card
+            self.flow.append(card)
+        scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.set_child(self.flow)
+        root.append(scroll)
+
+        foot = Gtk.Box(spacing=8)
+        foot.add_css_class("foot")
+        lab = Gtk.Label(label="APPLY TO")
+        lab.add_css_class("label")
+        foot.append(lab)
+        self.btn_here = Gtk.ToggleButton(label=self.machine.upper())
+        self.btn_all = Gtk.ToggleButton(label="ALL MACHINES")
+        self.btn_all.set_group(self.btn_here)
+        self.btn_here.set_active(True)
+        self.btn_all.connect("toggled", lambda b: self.set_all(b.get_active()))
+        foot.append(self.btn_here)
+        if len(self.hosts) > 1:
+            foot.append(self.btn_all)
+        self.host_labels: dict[str, Gtk.Label] = {}
+        hostbox = Gtk.Box(spacing=2, margin_start=10)
+        for h in self.hosts:
+            lb = Gtk.Label(label=f"■ {h}")
+            lb.add_css_class("host")
+            self.host_labels[h] = lb
+            hostbox.append(lb)
+        foot.append(hostbox)
+        self.status = Gtk.Label(xalign=0, hexpand=True, margin_start=10, ellipsize=3)
+        self.status.add_css_class("status")
+        foot.append(self.status)
+        for label, fn in (("SHUFFLE  R", self.shuffle), ("HOME  H", self.home)):
+            b = Gtk.Button(label=label)
+            b.connect("clicked", lambda _b, f=fn: f())
+            foot.append(b)
+        root.append(foot)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+        self.refresh()
+        cur = P.current_id()
+        if cur in self.cards:
+            self.flow.select_child(self.cards[cur])
+            GLib.idle_add(self.cards[cur].grab_focus)
+
+    def load_colors(self):
+        f = P.OUT / "colors.css"
+        if f.exists():
+            self.css_colors.load_from_path(str(f))
+        else:  # first run: show the panel in the machine's home theme
+            home = self.cfg.get("home") or "ember"
+            self.css_colors.load_from_string(P.out_css(P.load_theme(home)))
+
+    def refresh(self):
+        cur = P.current_id()
+        for tid, card in self.cards.items():
+            card.set_active(tid == cur)
+        name = self.cards[cur].theme.name if cur in self.cards else "none yet"
+        self.now_name.set_label(name.upper())
+        self.sub.set_label(f"COLOUR SCHEMES · {self.machine.upper()} · {len(self.cards)} THEMES")
+
+    def set_all(self, on: bool):
+        self.all_machines = on
+        for h, lb in self.host_labels.items():
+            lb.set_opacity(1.0 if on or h == self.machine else 0.45)
+
+    def set_host(self, h, state, tip=""):
+        lb = self.host_labels.get(h)
+        if not lb:
+            return
+        for cls in ("ok", "bad", "busy"):
+            lb.remove_css_class(cls)
+        if state:
+            lb.add_css_class(state)
+        lb.set_tooltip_text(tip or None)
+
+    def apply(self, tid: str):
+        if self.busy:
+            return
+        self.busy = True
+        card = self.cards[tid]
+        card.busy.set_visible(True)
+        targets = self.hosts if self.all_machines else [self.machine]
+        for h in self.host_labels:
+            self.set_host(h, "busy" if h in targets else None)
+        self.status.set_label(f"applying {card.theme.name}…")
+        args = [str(HERE / "pattern"), "set", tid, "-q"] + (["--all"] if self.all_machines else [])
+
+        def work():
+            p = subprocess.run(args, capture_output=True, text=True)
+            GLib.idle_add(self.done, tid, p.returncode, p.stdout, p.stderr, targets)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def done(self, tid, rc, out, err, targets):
+        self.busy = False
+        self.cards[tid].busy.set_visible(False)
+        self.load_colors()
+        for card in self.cards.values():
+            card.queue_draw()
+        self.refresh()
+        results = {}
+        for line in out.splitlines():
+            if ": " in line:
+                h, r = line.split(": ", 1)
+                results[h.strip()] = r.strip()
+        for h in targets:
+            r = results.get(h, "ok" if h == self.machine and rc in (0, 1) else "")
+            if h == self.machine or r in ("ok", "here"):
+                self.set_host(h, "ok")
+            else:
+                self.set_host(h, "bad", r or "no answer")
+        warn = [line for line in err.splitlines() if line.strip()]
+        name = self.cards[tid].theme.name
+        if rc == 0 and not warn:
+            self.status.set_label(f"{name} is live" + (" everywhere" if self.all_machines else ""))
+        else:
+            self.status.set_label(f"{name}: " + (warn[-1] if warn else "some machines did not answer"))
+            self.status.set_tooltip_text("\n".join(warn) or out)
+        return False
+
+    def shuffle(self):
+        import random
+        cur = P.current_id()
+        self.apply(random.choice([t for t in self.cards if t != cur]))
+
+    def home(self):
+        home = self.cfg.get("home")
+        if home in self.cards:
+            self.apply(home)
+
+    def on_key(self, _c, keyval, _code, state):
+        if state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK):
+            return False
+        k = Gdk.keyval_name(keyval) or ""
+        if k == "Escape" or k == "q":
+            self.close()
+            return True
+        if k in ("a", "A") and len(self.hosts) > 1:
+            (self.btn_here if self.all_machines else self.btn_all).set_active(True)
+            return True
+        if k in ("r", "R"):
+            self.shuffle()
+            return True
+        if k in ("h", "H"):
+            self.home()
+            return True
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.win = None
+
+    def do_activate(self):
+        if self.win is not None:  # opened again while open: toggle closed
+            self.win.close()
+            return
+        self.win = Panel(self)
+        self.win.connect("close-request", self._closed)
+        self.win.present()
+
+    def _closed(self, *_):
+        self.win = None
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(App().run([sys.argv[0]]))

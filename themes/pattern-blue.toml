@@ -1,0 +1,18 @@
+name = "Pattern Blue"
+blurb = "NERV alert screen: cobalt and ice on black"
+order = 10
+[colors]
+bg = "#070b14"
+panel = "#0d1422"
+line = "#1c2a45"
+fg = "#d6e2f5"
+subtext = "#9fb1cf"
+dim = "#5b6b8a"
+accent = "#2f7bff"
+accent2 = "#7cc8ff"
+deep = "#1546c8"
+alert = "#ff3b4e"
+ok = "#59d98e"
+warn = "#ffb547"
+info = "#7cc8ff"
+on_accent = "#ffffff"

@@ -1,0 +1,23 @@
+name = "Paper"
+blurb = "light: warm paper, ink and vermilion stamp"
+order = 23
+light = true
+[colors]
+bg = "#f2ede3"
+panel = "#e8e1d4"
+raised = "#ded6c7"
+line = "#c8bea9"
+fg = "#26221c"
+subtext = "#4f4840"
+dim = "#857b6c"
+faint = "#b8ae9b"
+accent = "#d2452f"
+accent2 = "#276d9c"
+deep = "#a8321f"
+alert = "#c62f3a"
+ok = "#4a8a3a"
+warn = "#a97400"
+info = "#276d9c"
+soft = "#e8907f"
+on_accent = "#fbf8f2"
+shadow = "#b5ab98"

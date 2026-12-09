@@ -1,0 +1,17 @@
+name = "Abyss"
+blurb = "deep sea black, bioluminescent cyan, jellyfish pink"
+order = 15
+[colors]
+bg = "#030c13"
+panel = "#07151f"
+line = "#132e3e"
+fg = "#cfe8f0"
+subtext = "#8fb5c3"
+dim = "#4d7383"
+accent = "#22d3ee"
+accent2 = "#ff7ad9"
+deep = "#0b8db0"
+alert = "#ff5d73"
+ok = "#4ee0a6"
+info = "#22d3ee"
+on_accent = "#030c13"

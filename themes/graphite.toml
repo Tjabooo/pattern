@@ -1,0 +1,18 @@
+name = "Graphite"
+blurb = "no colour at all: pencil greys and paper white"
+order = 22
+[colors]
+bg = "#0e0e0f"
+panel = "#161617"
+line = "#2d2d30"
+fg = "#e6e6e6"
+subtext = "#ababad"
+dim = "#6c6c70"
+accent = "#f0f0f0"
+accent2 = "#b9b9bc"
+deep = "#8a8a8f"
+alert = "#ff5f57"
+ok = "#a7d29a"
+soft = "#cfcfd2"
+info = "#c4c4c8"
+on_accent = "#0e0e0f"

@@ -1,0 +1,17 @@
+name = "Unit-01"
+blurb = "test type purple armour, berserk lime"
+order = 12
+[colors]
+bg = "#0d0a14"
+panel = "#161123"
+line = "#2b2342"
+fg = "#e4ddf0"
+subtext = "#aa9fc3"
+dim = "#6d6289"
+accent = "#93e43a"
+accent2 = "#a97cf5"
+deep = "#5bb51b"
+alert = "#ff5577"
+ok = "#93e43a"
+info = "#6ee7d8"
+on_accent = "#0d0a14"

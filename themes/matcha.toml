@@ -1,0 +1,17 @@
+name = "Matcha"
+blurb = "tea-house green, cream and bamboo"
+order = 14
+[colors]
+bg = "#0f120d"
+panel = "#171b14"
+line = "#2d3426"
+fg = "#e5e7d6"
+subtext = "#b5b9a3"
+dim = "#757b66"
+accent = "#a9ca6a"
+accent2 = "#ead59b"
+deep = "#6e9a3a"
+alert = "#e2645a"
+ok = "#a9ca6a"
+info = "#8cc4c0"
+on_accent = "#0f120d"

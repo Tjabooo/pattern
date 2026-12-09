@@ -1,0 +1,1209 @@
+#!/usr/bin/python3
+"""pattern: one palette, the whole desktop.
+
+Switches a system-wide color scheme: writes the palette in every format the desktop reads
+(GTK CSS, SCSS for eww, rofi, Hyprland Lua, hyprlock, Alacritty, kitty, dunst, shell, JSON),
+renders your own templates, recolors the wallpaper and reloads what is running.
+
+  pattern list                    themes (* = active)
+  pattern current                 active theme id
+  pattern set THEME [--all | --hosts a,b] [--no-wallpaper] [-q]
+  pattern random [--all]          any theme but the active one
+  pattern home [--all]            back to this machine's own theme (config: home)
+  pattern panel                   the picker window (GTK4; falls back to rofi)
+  pattern rofi                    the picker as a rofi menu
+  pattern render                  re-apply the active theme (after editing a template)
+  pattern show THEME              print a theme's palette
+  pattern adopt FILE [--from THEME] [--name NAME] [--dst PATH]
+                                  turn a config file into a template: every palette colour
+                                  in it becomes a {{token}} (or a {{mix(a,b,t)}} of two);
+                                  registers it in config.toml
+  pattern adopt FILE --inline css|scss [--from THEME]
+                                  rewrite a GTK CSS / SCSS file in place so its colours are
+                                  @accent / $accent, mix() and alpha() over an imported palette
+  pattern swatch THEME OUT.png    write a small swatch strip (used by the rofi picker)
+
+Files
+  themes     $PATTERN_THEMES, ~/.config/pattern/themes, <install dir>/themes (first match wins)
+  config     ~/.config/pattern/config.toml (see examples/config.toml)
+  templates  ~/.config/pattern/templates
+  output     ~/.config/pattern/current/   (import these from your configs)
+"""
+from __future__ import annotations
+
+import colorsys
+import json
+import os
+import random
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tomllib
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HOME = Path.home()
+CONF = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "pattern"
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "pattern"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "pattern"
+OUT = CONF / "current"
+SELF_DIR = Path(os.path.realpath(__file__)).parent
+
+# ───────────────────────────── colours ─────────────────────────────
+
+
+def hx(c: str) -> tuple[int, int, int]:
+    c = c.strip().lstrip("#")
+    if len(c) == 3:
+        c = "".join(ch * 2 for ch in c)
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", c):
+        raise ValueError(f"not a #rrggbb colour: {c!r}")
+    return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+
+
+def to_hex(rgb) -> str:
+    return "#%02x%02x%02x" % tuple(max(0, min(255, round(v))) for v in rgb)
+
+
+def mix(a: str, b: str, t: float) -> str:
+    """t=0 -> a, t=1 -> b"""
+    ra, rb = hx(a), hx(b)
+    return to_hex(ra[i] + (rb[i] - ra[i]) * t for i in range(3))
+
+
+def hls(c: str):
+    r, g, b = hx(c)
+    return colorsys.rgb_to_hls(r / 255, g / 255, b / 255)
+
+
+def from_hls(h, l, s) -> str:
+    r, g, b = colorsys.hls_to_rgb(h % 1.0, max(0, min(1, l)), max(0, min(1, s)))
+    return to_hex((r * 255, g * 255, b * 255))
+
+
+def luminance(c: str) -> float:
+    def ch(v):
+        v /= 255
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = hx(c)
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+
+def contrast(a: str, b: str) -> float:
+    la, lb = sorted((luminance(a), luminance(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+# ───────────────────────────── themes ─────────────────────────────
+
+REQUIRED = ("bg", "panel", "line", "fg", "dim", "accent", "accent2")
+# order matters for `adopt`: when two tokens share a value, the first one wins
+TOKENS = ("accent", "accent2", "bg", "panel", "line", "fg", "subtext", "dim", "deep", "alert",
+          "ok", "warn", "info", "soft", "raised", "faint", "on_accent", "shadow")
+TERM_NAMES = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+
+# names the existing rices use, so configs keep working after their palette block is swapped
+# for an import. alias -> token.
+ALIASES = {
+    "base": "bg", "surface": "panel", "overlay": "line", "text": "fg", "muted": "dim",
+    "sub": "subtext", "orange": "accent", "amber": "accent2", "gold": "accent2", "ember": "deep",
+    "violet": "accent", "pink": "accent2", "lavender": "soft", "cyan": "info", "red": "alert",
+    "green": "ok", "yellow": "warn", "ember-dim": "faint", "ember_dim": "faint",
+}
+
+
+def theme_dirs() -> list[Path]:
+    dirs = []
+    if os.environ.get("PATTERN_THEMES"):
+        dirs += [Path(p).expanduser() for p in os.environ["PATTERN_THEMES"].split(":")]
+    dirs += [CONF / "themes", SELF_DIR / "themes", HOME / ".local/share/pattern/themes"]
+    return [d for d in dirs if d.is_dir()]
+
+
+def theme_files() -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for d in reversed(theme_dirs()):  # earlier dirs override later ones
+        for f in sorted(d.glob("*.toml")):
+            found[f.stem] = f
+    return dict(sorted(found.items(), key=lambda kv: kv[0]))
+
+
+class Theme:
+    def __init__(self, tid: str, data: dict):
+        self.id = tid
+        self.name = data.get("name", tid)
+        self.blurb = data.get("blurb", "")
+        self.light = bool(data.get("light", False))
+        self.order = int(data.get("order", 50))
+        c = {k: v.lower() for k, v in data.get("colors", {}).items()}
+        missing = [k for k in REQUIRED if k not in c]
+        if missing:
+            raise ValueError(f"theme {tid}: missing colors {', '.join(missing)}")
+        for v in c.values():
+            hx(v)
+        dark_end = c["fg"] if self.light else c["bg"]
+        c.setdefault("raised", mix(c["panel"], c["line"], 0.3))
+        c.setdefault("subtext", mix(c["fg"], c["dim"], 0.45))
+        c.setdefault("faint", mix(c["line"], c["dim"], 0.27))
+        h, l, s = hls(c["accent"])
+        c.setdefault("deep", from_hls(h - 0.02, l * 0.78, min(1, s * 1.05)))
+        c.setdefault("soft", mix(c["accent"], c["fg"], 0.55))
+        c.setdefault("alert", "#c8333b" if self.light else "#e5484d")
+        c.setdefault("ok", "#3f8a3a" if self.light else "#a3d977")
+        c.setdefault("warn", "#b07a00" if self.light else "#f5c451")
+        c.setdefault("info", "#2f6fb0" if self.light else "#7fb8e8")
+        if "on_accent" not in c:
+            c["on_accent"] = c["bg"] if contrast(c["bg"], c["accent"]) >= contrast("#ffffff", c["accent"]) else "#ffffff"
+        c.setdefault("shadow", mix(dark_end, "#000000", 0.35) if not self.light else mix(c["fg"], "#000000", 0.2))
+        self.c = c
+        self.term = self._term(data.get("term", {}))
+        self.wall = data.get("wallpaper", {})
+
+    def _term(self, given: dict) -> list[str]:
+        c = self.c
+        hues = {"red": 0.0, "green": 0.33, "yellow": 0.12, "blue": 0.6, "magenta": 0.86, "cyan": 0.5}
+        if self.light:
+            norm_l, br_l, sat = 0.40, 0.32, 0.62
+        else:
+            norm_l, br_l, sat = 0.68, 0.78, 0.62
+        ah = hls(c["accent"])[0]
+        a2h = hls(c["accent2"])[0]
+        out = {}
+        for n, h in hues.items():
+            out[n] = from_hls(h, norm_l, sat)
+            out["bright_" + n] = from_hls(h, br_l, sat + 0.08)
+        out["red"], out["green"] = c["alert"], c["ok"]
+        out["bright_red"] = mix(c["alert"], c["fg"], 0.25)
+        out["bright_green"] = mix(c["ok"], c["fg"], 0.25)
+
+        def hue_dist(a, b):
+            d = abs(a - b) % 1.0
+            return min(d, 1 - d)
+
+        # the hue slot nearest each accent takes the accent itself: the terminal matches the theme
+        for col, hue in ((c["accent"], ah), (c["accent2"], a2h)):
+            if hls(col)[2] < 0.25:  # greys stay out of the colour slots
+                continue
+            slot = min(("yellow", "blue", "magenta", "cyan"), key=lambda n: hue_dist(hues[n], hue))
+            if hue_dist(hues[slot], hue) < 0.09:
+                out[slot] = col
+                out["bright_" + slot] = mix(col, c["fg"], 0.3)
+        if self.light:
+            out["black"], out["bright_black"] = c["fg"], c["subtext"]
+            out["white"], out["bright_white"] = c["line"], c["raised"]
+        else:
+            out["black"], out["bright_black"] = c["line"], c["dim"]
+            out["white"], out["bright_white"] = c["fg"], mix(c["fg"], "#ffffff", 0.45)
+        for k, v in given.items():
+            out[k] = v.lower()
+        return [out[n] for n in TERM_NAMES] + [out["bright_" + n] for n in TERM_NAMES]
+
+    def tokens(self) -> dict[str, str]:
+        t = dict(self.c)
+        for i, v in enumerate(self.term):
+            t[f"term{i}"] = v
+        for n, i in zip(TERM_NAMES, range(8)):
+            t[f"term_{n}"] = self.term[i]
+            t[f"term_bright_{n}"] = self.term[i + 8]
+        return t
+
+
+def load_theme(tid: str) -> Theme:
+    files = theme_files()
+    p = Path(tid).expanduser()
+    if p.suffix == ".toml" and p.is_file():
+        return Theme(p.stem, tomllib.loads(p.read_text()))
+    if tid not in files:
+        raise SystemExit(f"pattern: no theme '{tid}' (have: {', '.join(files)})")
+    return Theme(tid, tomllib.loads(files[tid].read_text()))
+
+
+def all_themes() -> list[Theme]:
+    out = []
+    for tid, f in theme_files().items():
+        try:
+            out.append(Theme(tid, tomllib.loads(f.read_text())))
+        except Exception as e:  # a broken theme file must not take the picker down
+            print(f"pattern: skipping {f}: {e}", file=sys.stderr)
+    return sorted(out, key=lambda t: (t.order, t.name.lower()))
+
+
+# ───────────────────────────── config ─────────────────────────────
+
+
+def load_config() -> dict:
+    f = CONF / "config.toml"
+    if not f.exists():
+        return {}
+    return tomllib.loads(f.read_text())
+
+
+def exp(p: str | Path) -> Path:
+    return Path(os.path.expandvars(str(p))).expanduser()
+
+
+def current_id() -> str | None:
+    f = STATE / "current"
+    return f.read_text().strip() if f.exists() else None
+
+
+# ───────────────────────────── templates ─────────────────────────────
+
+TOKEN_RE = re.compile(
+    r"\{\{\s*(mix\(\s*[a-z][a-z0-9_]*\s*,\s*[a-z][a-z0-9_]*\s*,\s*[0-9.]+\s*\)|[a-z][a-z0-9_]*)"
+    r"(?:\.([a-z]+))?(?::([0-9a-fA-F.]+))?\s*\}\}")
+MIX_RE = re.compile(r"mix\(\s*([a-z][a-z0-9_]*)\s*,\s*([a-z][a-z0-9_]*)\s*,\s*([0-9.]+)\s*\)")
+
+
+def fmt(value: str, form: str | None, arg: str | None) -> str:
+    if not value.startswith("#"):
+        return value
+    r, g, b = hx(value)
+    form = form or "hex6"
+    if form == "hex6":
+        return value
+    if form == "hex":
+        return value[1:]
+    if form == "upper":  # RRGGBB (MangoHud style)
+        return value[1:].upper()
+    if form == "rgb":
+        return f"{r}, {g}, {b}"
+    if form == "rgba":
+        return f"rgba({r}, {g}, {b}, {arg or '1'})"
+    if form == "hypr":  # Hyprland / hyprlock: rgba(rrggbbAA)
+        return f"rgba({value[1:]}{(arg or 'ff').lower()})"
+    if form == "hexa":  # #rrggbbAA
+        return f"{value}{(arg or 'ff').lower()}"
+    if form == "argb":  # #AArrggbb (Qt)
+        return f"#{(arg or 'ff').lower()}{value[1:]}"
+    if form == "dec":  # r,g,b without spaces
+        return f"{r},{g},{b}"
+    if form in ("hsl", "hsla"):
+        h, l, s = colorsys.rgb_to_hls(r / 255, g / 255, b / 255)
+        core = f"{round(h * 360)}, {round(s * 100)}%, {round(l * 100)}%"
+        return f"hsla({core}, {arg or '1'})" if form == "hsla" else f"hsl({core})"
+    raise ValueError(f"unknown format .{form}")
+
+
+def token_table(theme: Theme) -> dict[str, str]:
+    toks = theme.tokens()
+    toks.update({a: toks[t] for a, t in ALIASES.items() if "-" not in a})
+    toks["white"], toks["black"] = "#ffffff", "#000000"
+    toks["name"], toks["id"] = theme.name, theme.id
+    toks["light"] = "true" if theme.light else "false"
+    toks["scheme"] = "prefer-light" if theme.light else "prefer-dark"
+    return toks
+
+
+def render(text: str, theme: Theme) -> str:
+    toks = token_table(theme)
+
+    def sub(m):
+        key, form, arg = m.group(1), m.group(2), m.group(3)
+        mm = MIX_RE.fullmatch(key)
+        if mm:
+            a, b, t = mm.groups()
+            if a not in toks or b not in toks:
+                return m.group(0)
+            return fmt(mix(toks[a], toks[b], float(t)), form, arg)
+        if key not in toks:  # not ours (Go templates in oh-my-posh, jinja, ...): leave it
+            return m.group(0)
+        return fmt(toks[key], form, arg)
+
+    return TOKEN_RE.sub(sub, text)
+
+
+def write(path: Path, text: str | bytes) -> bool:
+    """atomic write; returns True if the content changed"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = text.encode() if isinstance(text, str) else text
+    if path.exists() and not path.is_symlink() and path.read_bytes() == data:
+        return False
+    tmp = path.with_name(f".{path.name}.pattern-tmp")
+    tmp.write_bytes(data)
+    if path.exists():
+        try:
+            os.chmod(tmp, path.stat().st_mode & 0o7777)
+        except OSError:
+            pass
+    os.replace(tmp, path)
+    return True
+
+
+# ───────────────────────────── built-in outputs ─────────────────────────────
+
+
+def named(theme: Theme) -> list[tuple[str, str]]:
+    """token + alias names with their values, tokens first"""
+    t = theme.c
+    out = [(k, t[k]) for k in TOKENS]
+    out += [(a, t[v]) for a, v in ALIASES.items()]
+    out += [(f"term{i}", v) for i, v in enumerate(theme.term)]
+    return out
+
+
+def out_css(theme: Theme) -> str:
+    c = theme.c
+    lines = [f"/* pattern: {theme.name} ({theme.id}). Generated, do not edit: pattern set <theme> rewrites it. */"]
+    lines += [f"@define-color {k.replace('_', '-')} {v};" for k, v in named(theme)]
+    # libadwaita / GTK4 + GTK3 named colours
+    adw = {
+        "accent_color": c["accent"], "accent_bg_color": c["accent"], "accent_fg_color": c["on_accent"],
+        "window_bg_color": c["bg"], "window_fg_color": c["fg"],
+        "view_bg_color": c["panel"], "view_fg_color": c["fg"],
+        "headerbar_bg_color": c["panel"], "headerbar_fg_color": c["fg"],
+        "headerbar_border_color": c["line"], "headerbar_backdrop_color": c["bg"],
+        "sidebar_bg_color": c["bg"], "sidebar_fg_color": c["subtext"],
+        "secondary_sidebar_bg_color": c["bg"], "secondary_sidebar_fg_color": c["subtext"],
+        "card_bg_color": c["panel"], "card_fg_color": c["fg"],
+        "popover_bg_color": c["panel"], "popover_fg_color": c["fg"],
+        "dialog_bg_color": c["panel"], "dialog_fg_color": c["fg"],
+        "thumbnail_bg_color": c["panel"], "thumbnail_fg_color": c["fg"],
+        "destructive_color": c["alert"], "destructive_bg_color": c["alert"], "destructive_fg_color": c["on_accent"],
+        "success_color": c["ok"], "success_bg_color": c["ok"], "success_fg_color": c["on_accent"],
+        "warning_color": c["warn"], "warning_bg_color": c["warn"], "warning_fg_color": c["on_accent"],
+        "error_color": c["alert"], "error_bg_color": c["alert"], "error_fg_color": c["on_accent"],
+        # GTK3 Adwaita
+        "theme_bg_color": c["bg"], "theme_fg_color": c["fg"], "theme_base_color": c["panel"],
+        "theme_text_color": c["fg"], "theme_selected_bg_color": c["accent"],
+        "theme_selected_fg_color": c["on_accent"], "borders": c["line"],
+        "insensitive_fg_color": c["dim"], "unfocused_borders": c["line"],
+    }
+    lines += [f"@define-color {k} {v};" for k, v in adw.items()]
+    return "\n".join(lines) + "\n"
+
+
+def out_gtk(theme: Theme) -> str:
+    """for ~/.config/gtk-{3,4}.0/gtk.css: named colours plus the few rules libadwaita needs"""
+    return out_css(theme) + (
+        "\n/* selection + focus follow the accent */\n"
+        "selection, *:selected { background-color: alpha(@accent_bg_color, 0.35); }\n"
+    )
+
+
+def out_scss(theme: Theme) -> str:
+    lines = [f"// pattern: {theme.name} ({theme.id}). Generated."]
+    lines += [f"${k.replace('_', '-')}: {v};" for k, v in named(theme)]
+    lines.append(f"$light: {'true' if theme.light else 'false'};")
+    return "\n".join(lines) + "\n"
+
+
+def out_rasi(theme: Theme) -> str:
+    c = theme.c
+    keys = ("bg", "panel", "raised", "line", "fg", "subtext", "dim", "accent", "accent2", "deep",
+            "alert", "ok", "warn", "info", "soft", "faint", "on_accent")
+    body = "\n".join(f"    {k.replace('_', '-')}: {c[k]};" for k in keys)
+    return (f"/* pattern: {theme.name}. Generated. */\n* {{\n{body}\n    bg-a: {c['bg']};\n}}\n"
+            f"element-text {{ highlight: bold {c['accent2']}; }}\n")
+
+
+def out_hyprland(theme: Theme) -> str:
+    c = theme.c
+    glow = "28" if theme.light else "40"
+    return f"""-- pattern: {theme.name} ({theme.id}). Generated: `dofile` it at the end of hyprland.lua.
+local P = {{
+{chr(10).join(f'    {k} = "{v[1:]}",' for k, v in named(theme) if re.fullmatch(r"[a-z0-9_]+", k))}
+}}
+if hl and hl.config then
+    hl.config({{
+        general = {{ col = {{ active_border = "rgba({c['accent'][1:]}ff)", inactive_border = "rgba({c['line'][1:]}ff)" }} }},
+        decoration = {{ shadow = {{ color = "rgba({c['accent'][1:]}{glow})", color_inactive = "rgba({c['shadow'][1:]}80)" }} }},
+        misc = {{ background_color = "rgb({c['bg'][1:]})" }},
+    }})
+end
+return P
+"""
+
+
+def out_hyprlock(theme: Theme) -> str:
+    lines = [f"# pattern: {theme.name}. Generated. `source` it from hyprlock.conf; values are hyprlang colours."]
+    for k, v in named(theme):
+        if re.fullmatch(r"[a-z0-9_]+", k):
+            lines.append(f"$pt_{k} = rgba({v[1:]}ff)")
+            lines.append(f"$pt_{k}_hex = {v[1:]}")
+    lines.append(f"$pt_wallpaper = {OUT / 'wallpaper.png'}")
+    lines.append(f"$pt_lock = {OUT / 'lock.png'}")
+    return "\n".join(lines) + "\n"
+
+
+def out_alacritty(theme: Theme) -> str:
+    c, t = theme.c, theme.term
+    n = TERM_NAMES
+    norm = "\n".join(f'{n[i]} = "{t[i]}"' for i in range(8))
+    bright = "\n".join(f'{n[i]} = "{t[i + 8]}"' for i in range(8))
+    return f"""# pattern: {theme.name}. Generated. Import it: [general] import = ["~/.config/pattern/current/alacritty.toml"]
+[colors.primary]
+background = "{c['bg']}"
+foreground = "{c['fg']}"
+dim_foreground = "{c['subtext']}"
+
+[colors.cursor]
+text = "{c['bg']}"
+cursor = "{c['accent']}"
+
+[colors.vi_mode_cursor]
+text = "{c['bg']}"
+cursor = "{c['accent2']}"
+
+[colors.selection]
+text = "CellForeground"
+background = "{mix(c['bg'], c['accent'], 0.28)}"
+
+[colors.search.matches]
+foreground = "{c['on_accent']}"
+background = "{c['accent2']}"
+
+[colors.search.focused_match]
+foreground = "{c['on_accent']}"
+background = "{c['accent']}"
+
+[colors.footer_bar]
+foreground = "{c['on_accent']}"
+background = "{c['accent']}"
+
+[colors.normal]
+{norm}
+
+[colors.bright]
+{bright}
+"""
+
+
+def out_kitty(theme: Theme) -> str:
+    c = theme.c
+    lines = [f"# pattern: {theme.name}. Generated. include ~/.config/pattern/current/kitty.conf",
+             f"background {c['bg']}", f"foreground {c['fg']}", f"cursor {c['accent']}",
+             f"cursor_text_color {c['bg']}", f"selection_background {mix(c['bg'], c['accent'], 0.3)}",
+             "selection_foreground none", f"url_color {c['accent2']}",
+             f"active_border_color {c['accent']}", f"inactive_border_color {c['line']}",
+             f"active_tab_background {c['accent']}", f"active_tab_foreground {c['on_accent']}",
+             f"inactive_tab_background {c['panel']}", f"inactive_tab_foreground {c['dim']}",
+             f"tab_bar_background {c['bg']}"]
+    lines += [f"color{i} {v}" for i, v in enumerate(theme.term)]
+    return "\n".join(lines) + "\n"
+
+
+def out_dunst(theme: Theme) -> str:
+    c = theme.c
+    return f"""# pattern: {theme.name}. Generated. dunst reads ~/.config/dunst/dunstrc.d/*.conf after dunstrc.
+[global]
+    frame_color = "{c['line']}"
+    highlight = "{c['accent2']}"
+    format = "<span size='small' weight='800' foreground='{c['accent']}'>%a</span>\\n<b>%s</b>\\n%b"
+
+[urgency_low]
+    background = "{c['bg']}f2"
+    foreground = "{c['subtext']}"
+    frame_color = "{c['line']}"
+
+[urgency_normal]
+    background = "{c['bg']}f2"
+    foreground = "{c['fg']}"
+    frame_color = "{c['accent']}"
+    highlight = "{c['accent2']}"
+
+[urgency_critical]
+    background = "{c['panel']}f2"
+    foreground = "{c['fg']}"
+    frame_color = "{c['alert']}"
+    highlight = "{c['alert']}"
+"""
+
+
+def out_sh(theme: Theme) -> str:
+    lines = [f"# pattern: {theme.name}. Generated. `. ~/.config/pattern/current/colors.sh`",
+             f"PATTERN_THEME={shlex.quote(theme.id)}", f"PATTERN_NAME={shlex.quote(theme.name)}",
+             f"PATTERN_LIGHT={'1' if theme.light else '0'}"]
+    for k, v in named(theme):
+        if re.fullmatch(r"[a-z0-9_]+", k):
+            lines.append(f"PT_{k.upper()}='{v}'")
+    return "\n".join(lines) + "\n"
+
+
+def out_json(theme: Theme) -> str:
+    return json.dumps({
+        "id": theme.id, "name": theme.name, "blurb": theme.blurb, "light": theme.light,
+        "colors": theme.c, "term": theme.term,
+        "aliases": {a: theme.c[t] for a, t in ALIASES.items()},
+    }, indent=2) + "\n"
+
+
+def out_deckskin(theme: Theme) -> str:
+    c = theme.c
+    keys = ("bg", "panel", "line", "fg", "subtext", "dim", "accent", "accent2", "deep", "alert", "on_accent")
+    body = "\n".join(f'{k:<9} = "{c[k if k != "alert" else "alert"]}"' for k in keys)
+    return f'# pattern: {theme.name}. Generated deckskin palette.\nname = "{theme.name}"\n\n[colors]\n{body}\n\n[font]\nui = "JetBrainsMono Nerd Font"\n'
+
+
+def out_nvim(theme: Theme) -> str:
+    items = ",\n".join(f'  {k} = "{v}"' for k, v in named(theme) if re.fullmatch(r"[a-z0-9_]+", k))
+    return f"-- pattern: {theme.name}. Generated.\nreturn {{\n  id = \"{theme.id}\",\n  light = {'true' if theme.light else 'false'},\n{items}\n}}\n"
+
+
+BUILTIN = {
+    "palette.json": out_json, "colors.css": out_css, "gtk.css": out_gtk, "colors.scss": out_scss,
+"colors.rasi": out_rasi, "hyprland.lua": out_hyprland,
+    "hyprlock-vars.conf": out_hyprlock, "alacritty.toml": out_alacritty, "kitty.conf": out_kitty,
+    "dunst.conf": out_dunst, "colors.sh": out_sh, "deckskin.toml": out_deckskin, "nvim.lua": out_nvim,
+}
+
+# ───────────────────────────── images ─────────────────────────────
+
+
+def png_bytes(w: int, h: int, rows: list[bytes]) -> bytes:
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    raw = b"".join(b"\x00" + r for r in rows)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def swatch_png(theme: Theme, w: int = 120, h: int = 48) -> bytes:
+    c = theme.c
+    stripes = [c["bg"], c["panel"], c["deep"], c["accent"], c["accent2"], c["fg"]]
+    row = bytearray()
+    for x in range(w):
+        row += bytes(hx(stripes[min(len(stripes) - 1, x * len(stripes) // w)]))
+    bar = bytes(hx(c["accent"])) * w
+    return png_bytes(w, h, [bar if y < 4 else bytes(row) for y in range(h)])
+
+
+def ramp_stops(theme: Theme):
+    c = theme.c
+    if theme.light:
+        hot = [(0.0, mix(c["fg"], "#000000", 0.2)), (0.18, c["fg"]), (0.36, c["deep"]), (0.52, c["accent"]),
+               (0.68, mix(c["accent"], c["bg"], 0.55)), (0.84, c["panel"]), (1.0, mix(c["bg"], "#ffffff", 0.5))]
+        cool = [(0.0, mix(c["fg"], "#000000", 0.2)), (0.2, c["fg"]), (0.4, mix(c["accent2"], c["fg"], 0.3)),
+                (0.58, c["accent2"]), (0.74, mix(c["accent2"], c["bg"], 0.6)), (0.88, c["panel"]),
+                (1.0, mix(c["bg"], "#ffffff", 0.5))]
+        return hot, cool
+    bg0 = mix(c["bg"], "#000000", 0.45)
+    hot = [(0.0, bg0), (0.1, c["bg"]), (0.2, mix(c["bg"], c["deep"], 0.18)), (0.32, mix(c["bg"], c["deep"], 0.42)),
+           (0.46, mix(c["deep"], c["bg"], 0.25)), (0.6, c["deep"]), (0.72, c["accent"]),
+           (0.84, mix(c["accent"], c["accent2"], 0.6)), (0.93, mix(c["accent2"], "#ffffff", 0.55)), (1.0, mix(c["fg"], "#ffffff", 0.7))]
+    a2 = c["accent2"]
+    cool = [(0.0, bg0), (0.1, c["bg"]), (0.2, mix(c["bg"], a2, 0.1)), (0.32, mix(c["bg"], a2, 0.26)),
+            (0.46, mix(c["bg"], a2, 0.48)), (0.6, mix(a2, c["deep"], 0.35)), (0.72, a2),
+            (0.82, mix(a2, "#ffffff", 0.35)), (0.92, mix(a2, "#ffffff", 0.65)), (1.0, mix(c["fg"], "#ffffff", 0.7))]
+    return hot, cool
+
+
+def recolor(src: Path, dst: Path, theme: Theme, width: int = 2560) -> bool:
+    """luminance gradient map: the picture keeps its shapes, the colours become the theme's.
+    Needs numpy + Pillow; returns False when they are missing."""
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return False
+    im = Image.open(src).convert("RGB")
+    if im.width > width:
+        im = im.resize((width, round(im.height * width / im.width)), Image.LANCZOS)
+    a = np.asarray(im, np.float32) / 255
+    lin = a ** 2.2
+    L = np.clip((0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2]) ** (1 / 2.2), 0, 1)
+    # where the source leans warm use the accent ramp, where it leans cool the accent2 ramp
+    warmth = np.clip((a[..., 0] - a[..., 2]) * 4 + 0.5, 0, 1)
+
+    def ramp(stops, x):
+        xs = np.array([s for s, _ in stops], np.float32)
+        cs = np.array([[v / 255 for v in hx(col)] for _, col in stops], np.float32)
+        return np.stack([np.interp(x, xs, cs[:, k]) for k in range(3)], -1)
+
+    hot, cool = ramp_stops(theme)
+    col = ramp(cool, L) * (1 - warmth[..., None]) + ramp(hot, L) * warmth[..., None]
+    out = Image.fromarray(np.clip(col * 255 + 0.5, 0, 255).astype(np.uint8))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp.png")
+    out.save(tmp, optimize=False, compress_level=3)
+    os.replace(tmp, dst)
+    return True
+
+
+def gradient_png(theme: Theme, dst: Path) -> None:
+    """no numpy: a small soft gradient (compositors scale it up smoothly)"""
+    c = theme.c
+    w, h = 192, 108
+    rows = []
+    for y in range(h):
+        row = bytearray()
+        for x in range(w):
+            dx, dy = (x - w * 0.72) / w, (y - h * 0.85) / h
+            glow = max(0.0, 1 - (dx * dx + dy * dy) ** 0.5 * 1.6) ** 2
+            col = mix(c["bg"], c["deep"], glow * 0.55)
+            row += bytes(hx(col))
+        rows.append(bytes(row))
+    write(dst, png_bytes(w, h, rows))
+
+
+# ───────────────────────────── session env ─────────────────────────────
+
+
+def session_env() -> dict:
+    """make reloads work from SSH or a systemd unit too: find the Hyprland + Wayland sockets"""
+    env = dict(os.environ)
+    run = Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    env["XDG_RUNTIME_DIR"] = str(run)
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={run}/bus")
+    hy = run / "hypr"
+    sig = env.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if (not sig or not (hy / sig).is_dir()) and hy.is_dir():
+        inst = [d for d in hy.iterdir() if (d / ".socket.sock").exists()]
+        if inst:
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = max(inst, key=lambda d: d.stat().st_mtime).name
+    if not env.get("WAYLAND_DISPLAY"):
+        socks = sorted(p.name for p in run.glob("wayland-*") if not p.name.endswith(".lock"))
+        if socks:
+            env["WAYLAND_DISPLAY"] = socks[0]
+    return env
+
+
+def sh(cmd: str, env: dict, timeout: float = 15) -> tuple[int, str]:
+    try:
+        p = subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return 124, "timed out"
+
+
+def detach(cmd: str, env: dict) -> None:
+    subprocess.Popen(["setsid", "-f", "sh", "-c", cmd], env=env, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def running(name: str) -> bool:
+    return subprocess.run(["pgrep", "-x", name], capture_output=True).returncode == 0
+
+
+# ───────────────────────────── apply ─────────────────────────────
+
+
+def as_png(p: Path) -> Path:
+    """links are named *.png, and some loaders trust the name: convert other formats once"""
+    if p.suffix.lower() == ".png":
+        return p
+    dst = CACHE / "walls" / f"keep-{p.stem}-{int(p.stat().st_mtime)}.png"
+    if dst.exists():
+        return dst
+    try:
+        from PIL import Image
+    except ImportError:
+        return p
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    Image.open(p).convert("RGB").save(dst, compress_level=3)
+    return dst
+
+
+def set_wallpaper(theme: Theme, cfg: dict, env: dict, log) -> None:
+    w = cfg.get("wallpaper", {})
+    if not w:
+        return
+    machine_keep = w.get("keep", {})
+    lock_keep = w.get("keep_lock", {})
+
+    def pick(src_key: str, keep: dict, label: str) -> Path | None:
+        if theme.id in keep:
+            p = exp(keep[theme.id])
+            if p.exists():
+                return as_png(p)
+        pre = w.get("prebuilt")  # <dir>/<theme>[-lock].png made elsewhere (`pattern wallpaper`)
+        if pre:
+            p = exp(pre) / f"{theme.id}{'' if label == 'wallpaper' else '-lock'}.png"
+            if p.exists():
+                return p
+        src = w.get(src_key) or w.get("source")
+        if not src:
+            return None
+        src = exp(src)
+        if not src.exists():
+            log(f"wallpaper: {src} missing")
+            return None
+        key = f"{theme.id}-{label}-{src.stem}-{int(src.stat().st_mtime)}-{zlib.crc32(json.dumps(theme.c, sort_keys=True).encode()):08x}"
+        dst = CACHE / "walls" / f"{key}.png"
+        if not dst.exists():
+            if not recolor(src, dst, theme, int(w.get("width", 2560))):
+                dst = CACHE / "walls" / f"{theme.id}-gradient.png"
+                gradient_png(theme, dst)
+        return dst
+
+    for name, src_key, keep in (("wallpaper.png", "source", machine_keep), ("lock.png", "lock_source", lock_keep)):
+        img = pick(src_key, keep, name.split(".")[0])
+        if img:
+            link = OUT / name
+            tmp = OUT / f".{name}.lnk"
+            if tmp.is_symlink() or tmp.exists():
+                tmp.unlink()
+            tmp.symlink_to(img)
+            os.replace(tmp, link)
+
+    setter = w.get("setter", "swaybg")
+    wall = (OUT / "wallpaper.png").resolve()
+    if setter == "swaybg":
+        # start the new one first, then retire the old ones: no flash of background colour
+        old = subprocess.run(["pgrep", "-x", "swaybg"], capture_output=True, text=True).stdout.split()
+        mode = w.get("mode", "fill")
+        detach(f"exec swaybg -i {shlex.quote(str(OUT / 'wallpaper.png'))} -m {mode}", env)
+        if old:
+            detach(f"sleep 0.8; kill {' '.join(old)}", env)
+    elif setter == "hyprpaper":
+        mons = w.get("monitors") or [""]
+        for m in mons:
+            rc, out = sh(f"hyprctl hyprpaper wallpaper {shlex.quote(f'{m},{wall}')}", env)
+            if rc != 0 or "error" in out.lower():
+                log(f"hyprpaper: {out[:120]}")
+    elif setter not in ("none", ""):
+        sh(setter.replace("{wallpaper}", shlex.quote(str(wall))), env)
+
+
+DEFAULT_RELOAD = [
+    # (only-if-running, command)
+    ("waybar", "pkill -SIGUSR2 -x waybar"),
+    ("dunst", "dunstctl reload"),
+    ("kitty", "pkill -SIGUSR1 -x kitty"),
+]
+
+
+def apply(theme: Theme, wallpaper: bool = True, quiet: bool = False) -> list[str]:
+    cfg = load_config()
+    msgs: list[str] = []
+    log = msgs.append
+    env = session_env()
+    OUT.mkdir(parents=True, exist_ok=True)
+
+    for name, fn in BUILTIN.items():
+        write(OUT / name, fn(theme))
+    tdir = CONF / "templates"
+    for t in cfg.get("template", []):
+        src = exp(t["src"]) if "/" in t["src"] else tdir / t["src"]
+        dst = exp(t.get("dst", OUT / Path(t["src"]).name))
+        try:
+            write(dst, render(src.read_text(), theme))
+        except Exception as e:
+            log(f"template {src.name}: {e}")
+
+    if wallpaper:
+        try:
+            set_wallpaper(theme, cfg, env, log)
+        except Exception as e:
+            log(f"wallpaper: {e}")
+
+    STATE.mkdir(parents=True, exist_ok=True)
+    write(STATE / "current", theme.id + "\n")
+
+    if env.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+        rc, out = sh(f"hyprctl eval {shlex.quote('dofile(' + json.dumps(str(OUT / 'hyprland.lua')) + ')')}", env)
+        if rc != 0 or out.strip() not in ("ok", ""):
+            log(f"hyprland: {out[:160]}")
+
+    rl = cfg.get("reload", {})
+    for proc, cmd in DEFAULT_RELOAD:
+        if proc not in rl.get("skip", []) and running(proc):
+            rc, out = sh(cmd, env)
+            if rc != 0:
+                log(f"{proc}: {out[:120]}")
+    for d in rl.get("eww", []):
+        d = exp(d)
+        if sh(f"eww -c {shlex.quote(str(d))} ping", env, 3)[1].strip() == "pong":
+            rc, out = sh(f"eww -c {shlex.quote(str(d))} reload", env)
+            if rc != 0:
+                log(f"eww {d.parent.name}: {out[:120]}")
+    for cmd in rl.get("commands", []):
+        rc, out = sh(cmd, env, 30)
+        if rc != 0:
+            log(f"`{cmd[:40]}`: {out[:120]}")
+    for cmd in rl.get("background", []):
+        detach(render(cmd, theme), env)
+
+    if not quiet:
+        for m in msgs:
+            print(f"pattern: {m}", file=sys.stderr)
+    return msgs
+
+
+def remote(theme_id: str, hosts: list[str], cfg: dict) -> dict[str, str]:
+    table = cfg.get("hosts", {})
+    me = cfg.get("machine")
+
+    def one(h):
+        if h == me:
+            return h, "here"
+        alias = table.get(h, h)
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", alias,
+               f"~/.local/bin/pattern set {shlex.quote(theme_id)} -q --local"]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+            return h, "ok" if p.returncode == 0 else (p.stderr.strip().splitlines() or ["failed"])[-1][:100]
+        except subprocess.TimeoutExpired:
+            return h, "timed out"
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return dict(ex.map(one, hosts))
+
+
+# ───────────────────────────── adopt ─────────────────────────────
+
+
+MATCH_TOKENS = ("accent", "accent2", "bg", "panel", "line", "fg", "subtext", "dim", "deep", "alert",
+                "ok", "raised", "faint", "soft", "info", "warn", "on_accent", "shadow")
+
+
+FAMILY = {"accent": "a", "accent2": "a", "deep": "a", "soft": "a", "alert": "r", "ok": "g",
+          "warn": "y", "info": "i"}
+
+
+def expression_for(rgb: tuple[int, int, int], theme: Theme, tol: float = 7.0) -> str | None:
+    """an exact token, or mix(a, b, t) of two tokens (plus black/white) within `tol` (RGB distance)"""
+    toks = token_table(theme)
+    names = list(MATCH_TOKENS) + [f"term{i}" for i in range(16)]
+    exact = next((n for n in names if hx(toks[n]) == rgb), None)
+    if exact:
+        return exact
+
+    def dist(a, b):
+        return sum((a[k] - b[k]) ** 2 for k in range(3)) ** 0.5
+    near = min(MATCH_TOKENS, key=lambda n: dist(hx(toks[n]), rgb))
+    if dist(hx(toks[near]), rgb) <= tol * 0.6:
+        return near
+    pool = [t for t in MATCH_TOKENS if t not in ("on_accent", "shadow")] + ["white", "black"]
+    best = None
+    for i, a in enumerate(pool):
+        A = hx(toks[a])
+        for b in pool[i + 1:]:
+            B = hx(toks[b])
+            d = [B[k] - A[k] for k in range(3)]
+            dd = sum(v * v for v in d)
+            if dd == 0:
+                continue
+            t = sum((rgb[k] - A[k]) * d[k] for k in range(3)) / dd
+            t = round(min(1.0, max(0.0, t)), 2)
+            if t in (0.0, 1.0):
+                continue
+            P = [A[k] + d[k] * t for k in range(3)]
+            err = sum((P[k] - rgb[k]) ** 2 for k in range(3)) ** 0.5
+            # prefer mixes that mean something in every theme: a hue with a neutral, or two
+            # members of the accent family. accent + warn (say) lands somewhere odd elsewhere.
+            fa, fb = FAMILY.get(a, "n"), FAMILY.get(b, "n")
+            score = err + (0 if "n" in (fa, fb) or fa == fb else 6) + (1 if b in ("white", "black") else 0)
+            if err <= tol and (best is None or score < best[0]):
+                best = (score, f"mix({a},{b},{t:g})")
+    return best[1] if best else None
+
+
+def templatize(text: str, theme: Theme, fuzzy: bool = True) -> tuple[str, int, list[str]]:
+    n = 0
+    missed: list[str] = []
+
+    def expr(rgb, raw, alpha: float = 1.0):
+        nonlocal n
+        tol = (7.0 if alpha > 0.3 else 30.0) if fuzzy else 0.0
+        e = expression_for(rgb, theme, tol)
+        if not e and fuzzy:
+            # a saturated shade nothing matches closely (a hand-picked lighter orange, say) would
+            # stay orange in every theme: better to follow the nearest palette mix
+            h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in rgb))
+            if s > 0.3 and 0.06 < l < 0.97:
+                e = expression_for(rgb, theme, 45.0)
+        if e:
+            n += 1
+        elif raw.lower() not in missed:
+            missed.append(raw.lower())
+        return e
+
+    def hexsub(m):
+        pre, h = m.group(1), m.group(2)
+        e = expr(hx(h), "#" + h)
+        if not e:
+            return m.group(0)
+        if pre == "#":
+            return "{{%s}}" % e
+        form = "upper" if h.isupper() and not h.isdigit() else "hex"
+        return "%s{{%s.%s}}" % (pre, e, form)
+
+    # #rrggbb (also the first 6 of #rrggbbaa); bare rrggbb only after rgba( / rgb( / 0x
+    text = re.sub(r"(#)([0-9a-fA-F]{6})(?=(?:[0-9a-fA-F]{2})?(?![0-9a-zA-Z_]))", hexsub, text)
+    text = re.sub(r"((?:rgba?\(|0x))([0-9a-fA-F]{6})(?=[0-9a-fA-F]{0,2}\))", hexsub, text)
+
+    # key=RRGGBB[,RRGGBB...] lines (MangoHud and friends)
+    def kvline(m):
+        vals = m.group(2).split(",")
+        outs = []
+        for v in vals:
+            s = v.strip()
+            if re.fullmatch(r"[0-9a-fA-F]{6}", s) and not s.isdigit():
+                e = expr(hx(s), "#" + s)
+                outs.append(v.replace(s, "{{%s.%s}}" % (e, "upper" if s.isupper() else "hex")) if e else v)
+            else:
+                outs.append(v)
+        return m.group(1) + ",".join(outs)
+
+    text = re.sub(r"(?m)^([ \t]*[A-Za-z_][\w.-]*[ \t]*=[ \t]*)((?:[0-9a-fA-F]{6}[ \t]*,[ \t]*)*[0-9a-fA-F]{6})[ \t]*$", kvline, text)
+
+    def rgbsub(m):
+        rgb = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if max(rgb) > 255:
+            return m.group(0)
+        e = expr(rgb, to_hex(rgb))
+        return "{{%s.rgb}}" % e if e else m.group(0)
+
+    text = re.sub(r"(?<=rgba\()\s*(\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3})(?=\s*,)", rgbsub, text)
+    text = re.sub(r"(?<=rgb\()\s*(\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3})(?=\s*\))", rgbsub, text)
+
+    def hslsub(m):
+        h, s, l, a = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+        r, g, b = colorsys.hls_to_rgb(h / 360, l / 100, s / 100)
+        rgb = (round(r * 255), round(g * 255), round(b * 255))
+        e = expr(rgb, m.group(0), float(a) if a else 1.0)
+        if not e:
+            return m.group(0)
+        return "{{%s.hsla:%s}}" % (e, a) if a else "{{%s.hsl}}" % e
+
+    text = re.sub(r"hsla?\(\s*(\d{1,3}),\s*(\d{1,3})%,\s*(\d{1,3})%(?:,\s*([0-9.]+))?\s*\)", hslsub, text)
+    return text, n, missed
+
+
+def inline_vars(text: str, theme: Theme, dialect: str) -> tuple[str, int, list[str]]:
+    """rewrite literal colours in a CSS (GTK) or SCSS file as expressions over the palette
+    variables (@accent / $accent, mix(), alpha()), so the file follows an imported palette."""
+    n = 0
+    missed: list[str] = []
+    sig = "@" if dialect == "css" else "$"
+
+    def var(tok):
+        if tok == "white":
+            return "#ffffff"
+        if tok == "black":
+            return "#000000"
+        return sig + tok.replace("_", "-")
+
+    def expr(rgb, raw, alpha=None):
+        nonlocal n
+        tol = 7.0 if (alpha is None or alpha > 0.3) else 30.0
+        e = expression_for(rgb, theme, tol)
+        if not e:
+            h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in rgb))
+            if s > 0.3 and 0.06 < l < 0.97:
+                e = expression_for(rgb, theme, 45.0)
+        if not e:
+            if raw.lower() not in missed:
+                missed.append(raw.lower())
+            return None
+        n += 1
+        mm = MIX_RE.fullmatch(e)
+        if mm:
+            a, b, t = mm.groups()
+            core = (f"mix({var(a)}, {var(b)}, {t})" if dialect == "css"
+                    else f"mix({var(b)}, {var(a)}, {round(float(t) * 100)}%)")
+        else:
+            core = var(e)
+        if alpha is not None and alpha < 1:
+            a = f"{alpha:.3f}".rstrip("0").rstrip(".")
+            return f"alpha({core}, {a})" if dialect == "css" else f"rgba({core}, {a})"
+        return core
+
+    def skip_line(line):
+        s = line.strip()
+        return s.startswith("@define-color") or re.match(r"\$[\w-]+\s*:", s) or s.startswith("@import")
+
+    out_lines = []
+    for line in text.split("\n"):
+        if skip_line(line):
+            out_lines.append(line)
+            continue
+
+        def rgba_sub(m):
+            r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            a = float(m.group(4)) if m.group(4) else None
+            if max(r, g, b) > 255:
+                return m.group(0)
+            return expr((r, g, b), m.group(0), a) or m.group(0)
+
+        line = re.sub(r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*([0-9.]+)\s*)?\)", rgba_sub, line)
+
+        def hex_sub(m):
+            h, aa = m.group(1), m.group(2)
+            a = int(aa, 16) / 255 if aa else None
+            return expr(hx(h), "#" + h + (aa or ""), a) or m.group(0)
+
+        line = re.sub(r"#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?(?![0-9a-zA-Z_])", hex_sub, line)
+        out_lines.append(line)
+    return "\n".join(out_lines), n, missed
+
+
+def adopt(path: Path, theme: Theme, name: str | None, dst: str | None, inline: str | None = None) -> None:
+    text = path.read_text()
+    if inline:
+        if inline not in ("css", "scss"):
+            raise SystemExit("pattern: --inline css|scss")
+        new, n, missed = inline_vars(text, theme, inline)
+        bak = path.with_name(path.name + ".pre-pattern")
+        if not bak.exists():
+            shutil.copy2(path, bak)
+        write(path, new)
+        print(f"{path}: {n} colours now follow the palette (backup {bak.name})")
+        if missed:
+            print(f"  left alone: {' '.join(missed[:12])}" + (" ..." if len(missed) > 12 else ""))
+        return
+    tmpl, n, missed = templatize(text, theme)
+    name = name or path.name
+    tdir = CONF / "templates"
+    tdir.mkdir(parents=True, exist_ok=True)
+    target = tdir / name
+    if target.exists():
+        raise SystemExit(f"pattern: {target} exists; pick another --name")
+    target.write_text(tmpl)
+    back = render(tmpl, theme).splitlines()
+    diff = sum(1 for x, y in zip(back, text.splitlines()) if x != y)
+    if diff:
+        print(f"  {diff} line(s) render back a shade off (nearest palette mix); the rest is exact")
+    dst = dst or str(path).replace(str(HOME), "~", 1)
+    cfgf = CONF / "config.toml"
+    block = f'\n[[template]]\nsrc = "{name}"\ndst = "{dst}"\n'
+    with cfgf.open("a") as f:
+        f.write(block)
+    print(f"{target}: {n} colours became tokens; registered -> {dst}")
+    if missed:
+        print(f"  left alone (no close palette match): {' '.join(missed[:12])}" + (" ..." if len(missed) > 12 else ""))
+
+
+# ───────────────────────────── pickers ─────────────────────────────
+
+
+def rofi_pick(cfg: dict) -> str | None:
+    themes = all_themes()
+    cur = current_id()
+    icons = CACHE / "swatches"
+    icons.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for t in themes:
+        icon = icons / f"{t.id}.png"
+        write(icon, swatch_png(t))
+        mark = "  ●" if t.id == cur else ""
+        rows.append(f"{t.name}{mark}  <span alpha='55%'>{t.blurb}</span>\0icon\x1f{icon}")
+    theme_arg = []
+    rt = cfg.get("rofi_theme")
+    if rt and exp(rt).exists():
+        theme_arg = ["-theme", str(exp(rt))]
+    sel = next((i for i, t in enumerate(themes) if t.id == cur), 0)
+    p = subprocess.run(["rofi", "-dmenu", "-i", "-markup-rows", "-show-icons", "-p", "PATTERN",
+                        "-selected-row", str(sel), "-format", "i", *theme_arg],
+                       input="\n".join(rows), capture_output=True, text=True)
+    if p.returncode != 0 or not p.stdout.strip():
+        return None
+    return themes[int(p.stdout.strip())].id
+
+
+# ───────────────────────────── cli ─────────────────────────────
+
+
+def notify(msg: str, env: dict | None = None) -> None:
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "pattern", "-t", "2500", "Pattern", msg],
+                       env=env or session_env(), capture_output=True)
+
+
+def cmd_set(tid: str, args: list[str]) -> int:
+    cfg = load_config()
+    theme = load_theme(tid)
+    quiet = "-q" in args
+    hosts: list[str] = []
+    if "--all" in args and "--local" not in args:
+        hosts = list(cfg.get("hosts", {}).keys())
+    if "--hosts" in args and "--local" not in args:
+        hosts = args[args.index("--hosts") + 1].split(",")
+    msgs = apply(theme, wallpaper="--no-wallpaper" not in args, quiet=quiet)
+    if not quiet:
+        print(f"{theme.name}: applied here" + (f" ({len(msgs)} warnings)" if msgs else ""))
+    others = [h for h in hosts if h != cfg.get("machine")]
+    if others:
+        res = remote(theme.id, others, cfg)
+        for h, r in res.items():
+            print(f"{h}: {r}")
+        return 0 if all(r in ("ok", "here") for r in res.values()) else 1
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "list":
+        cur = current_id()
+        for t in all_themes():
+            print(f"{'*' if t.id == cur else ' '} {t.id:<14} {t.name:<16} {t.blurb}")
+        return 0
+    if cmd == "current":
+        print(current_id() or "")
+        return 0
+    if cmd == "show":
+        t = load_theme(rest[0])
+        for k, v in t.c.items():
+            print(f"{k:<10} {v}")
+        print("term      ", " ".join(t.term))
+        return 0
+    if cmd == "set":
+        if not rest:
+            raise SystemExit("usage: pattern set THEME [--all]")
+        return cmd_set(rest[0], rest[1:])
+    if cmd == "random":
+        cur = current_id()
+        pool = [t.id for t in all_themes() if t.id != cur]
+        return cmd_set(random.choice(pool), rest)
+    if cmd == "home":
+        home = load_config().get("home")
+        if not home:
+            raise SystemExit("pattern: set `home = \"<theme>\"` in ~/.config/pattern/config.toml")
+        return cmd_set(home, rest)
+    if cmd == "render":
+        cur = current_id() or load_config().get("home")
+        if not cur:
+            raise SystemExit("pattern: nothing applied yet")
+        apply(load_theme(cur), wallpaper="--wallpaper" in rest)
+        return 0
+    if cmd == "rofi":
+        tid = rofi_pick(load_config())
+        if tid:
+            rc = cmd_set(tid, rest + ["-q"])
+            notify(f"{load_theme(tid).name}" + (" on every machine" if "--all" in rest else ""))
+            return rc
+        return 0
+    if cmd == "panel":
+        panel = SELF_DIR / "pattern-panel"
+        try:
+            import gi  # noqa: F401
+            gi.require_version("Gtk", "4.0")
+            from gi.repository import Gtk  # noqa: F401
+        except Exception:
+            return main(["rofi", *rest])
+        os.execv(str(panel), [str(panel), *rest])
+    if cmd == "adopt":
+        if not rest:
+            raise SystemExit("usage: pattern adopt FILE [--from THEME] [--name NAME] [--dst PATH]")
+
+        def opt(k):
+            return rest[rest.index(k) + 1] if k in rest else None
+        frm = opt("--from") or current_id() or load_config().get("home")
+        if not frm:
+            raise SystemExit("pattern: which theme is the file in now? --from THEME")
+        adopt(exp(rest[0]), load_theme(frm), opt("--name"), opt("--dst"), opt("--inline"))
+        return 0
+    if cmd == "swatch":
+        write(exp(rest[1]), swatch_png(load_theme(rest[0])))
+        return 0
+    if cmd == "wallpaper":  # pattern wallpaper THEME SRC OUT: recolor one picture
+        t = load_theme(rest[0])
+        if not recolor(exp(rest[1]), exp(rest[2]), t):
+            raise SystemExit("pattern: recolor needs python numpy + pillow")
+        return 0
+    raise SystemExit(f"pattern: unknown command '{cmd}' (pattern --help)")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

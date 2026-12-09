@@ -1,0 +1,16 @@
+name = "Merlot"
+blurb = "wine cellar: deep rosé and champagne gold"
+order = 21
+[colors]
+bg = "#120a0d"
+panel = "#1c1015"
+line = "#3b2129"
+fg = "#f1e0e3"
+subtext = "#c4a8ae"
+dim = "#855f69"
+accent = "#e0567a"
+accent2 = "#ecc173"
+deep = "#a3244a"
+alert = "#ff4f4f"
+ok = "#9fd38a"
+on_accent = "#120a0d"

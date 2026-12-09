@@ -1,0 +1,37 @@
+# ~/.config/pattern/config.toml (every key is optional)
+
+machine = "desk"            # this machine's name in [hosts]; the panel labels itself with it
+home = "ember"              # `pattern home` / the panel's HOME button
+rofi_theme = "~/.config/rofi/deck.rasi"   # look of `pattern rofi` (the picker without GTK4)
+
+[wallpaper]
+source = "~/Pictures/wallpaper.jpg"       # recoloured into every theme (needs numpy + Pillow)
+lock_source = "~/Pictures/lock.jpg"       # optional, defaults to source
+setter = "swaybg"                         # swaybg | hyprpaper | none | any command with {wallpaper}
+mode = "fill"                             # swaybg -m
+# monitors = ["eDP-1"]                    # hyprpaper: one entry per monitor ("" = all)
+# hand-made pictures for some themes instead of the recolour
+[wallpaper.keep]
+ember = "~/Pictures/ember-wall.png"
+[wallpaper.keep_lock]
+ember = "~/Pictures/ember-lock.png"
+
+# files that cannot import a palette: render them from a template (`pattern adopt FILE` makes one)
+[[template]]
+src = "hyprlock.conf"                     # in ~/.config/pattern/templates/
+dst = "~/.config/pattern/current/hyprlock.conf"
+
+[[template]]
+src = "dunstrc"
+dst = "~/.config/dunst/dunstrc.d/90-pattern.conf"
+
+[reload]
+eww = ["~/.config/eww"]                   # `eww reload` for each config dir whose daemon is up
+commands = []                             # shell commands run after every switch
+background = []                           # slow ones, run detached ({{tokens}} allowed)
+# skip = ["kitty"]                        # built-in reloads to leave out: waybar, dunst, kitty
+
+# `pattern set THEME --all` (and the panel's ALL MACHINES) runs `pattern set` on these over SSH
+[hosts]
+desk = "desk"
+laptop = "laptop.lan"

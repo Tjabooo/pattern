@@ -1,0 +1,17 @@
+name = "Coral"
+blurb = "night reef: coral red and lagoon aqua on navy"
+order = 19
+[colors]
+bg = "#0b111c"
+panel = "#121a28"
+line = "#22304a"
+fg = "#e3e9f2"
+subtext = "#a9b5c9"
+dim = "#66748f"
+accent = "#ff7466"
+accent2 = "#5fe1e6"
+deep = "#e2483a"
+alert = "#ff4d6a"
+ok = "#6fdc9a"
+info = "#5fe1e6"
+on_accent = "#0b111c"

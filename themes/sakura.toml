@@ -1,0 +1,17 @@
+name = "Sakura"
+blurb = "plum night, cherry blossom pink, mint"
+order = 13
+[colors]
+bg = "#140d12"
+panel = "#1e141b"
+line = "#3a2833"
+fg = "#f2dfe7"
+subtext = "#c6a9b6"
+dim = "#876a78"
+accent = "#ff8fb4"
+accent2 = "#9fe3c9"
+deep = "#e2507f"
+alert = "#ff5a5f"
+ok = "#9fe3c9"
+info = "#a9c8ff"
+on_accent = "#140d12"
