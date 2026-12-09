@@ -246,6 +246,7 @@ hl.window_rule({
     float  = true,
     center = true,
     size   = { 1062, 720 },
+    opacity = "1.0 override 1.0 override",
 })
 hl.bind("SUPER + ALT + P", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/pattern panel"))  -- colour schemes
 pcall(dofile, os.getenv("HOME") .. "/.config/pattern/current/hyprland.lua")

@@ -20,6 +20,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
+gi.require_version("Graphene", "1.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 HERE = Path(os.path.realpath(__file__)).parent
@@ -29,10 +30,11 @@ P = importlib.util.module_from_spec(_spec)
 _loader.exec_module(P)
 
 APP_ID = "dev.tjabo.pattern"
-CARD_W, CARD_H = 236, 128
+CARD_W, CARD_H = 214, 118
 
 PANEL_CSS = """
-window.pattern { background-color: @bg; color: @fg; border-top: 3px solid @accent; }
+window.pattern { background-color: @bg; color: @fg; }
+.pattern .root { background-color: @bg; border-top: 3px solid @accent; }
 .pattern * { font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace; border-radius: 0; box-shadow: none; }
 .pattern .head { padding: 16px 20px 12px 20px; border-bottom: 1px solid @line; }
 .pattern .brand { font-size: 22px; font-weight: 900; color: @accent; }
@@ -89,12 +91,11 @@ class Card(Gtk.FlowBoxChild):
         self.busy.set_visible(False)
         row.append(self.busy)
         box.append(row)
-        blurb = Gtk.Label(label=theme.blurb, xalign=0, wrap=True, max_width_chars=34)
+        blurb = Gtk.Label(label=theme.blurb, xalign=0, wrap=True, max_width_chars=30)
         blurb.set_lines(2)
         blurb.add_css_class("blurb")
         box.append(blurb)
         self.set_child(box)
-        self.set_tooltip_text(f"{theme.name} ({theme.id})")
 
     def set_active(self, on: bool):
         self.badge.set_visible(on)
@@ -215,6 +216,7 @@ class Panel(Gtk.ApplicationWindow):
         self.load_colors()
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.add_css_class("root")
         self.set_child(root)
 
         head = Gtk.Box(spacing=14)
@@ -395,9 +397,27 @@ class Panel(Gtk.ApplicationWindow):
         return False
 
 
+def save_shot(win, path):
+    """render the window into a PNG without needing it on screen (README pictures)"""
+    child = win.get_child()
+    w, h = child.get_width(), child.get_height()
+    paint = Gtk.WidgetPaintable.new(child)
+    snap = Gtk.Snapshot()
+    snap.scale(2, 2)
+    paint.snapshot(snap, w, h)
+    node = snap.to_node()
+    from gi.repository import Graphene
+    tex = win.get_renderer().render_texture(node, Graphene.Rect().init(0, 0, w * 2, h * 2))
+    tex.save_to_png(path)
+    win.get_application().quit()
+    return False
+
+
 class App(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        shot = os.environ.get("PATTERN_PANEL_SHOT")
+        super().__init__(application_id=APP_ID + (".shot" if shot else ""),
+                         flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
         self.win = None
 
     def do_activate(self):
@@ -407,6 +427,8 @@ class App(Gtk.Application):
         self.win = Panel(self)
         self.win.connect("close-request", self._closed)
         self.win.present()
+        if os.environ.get("PATTERN_PANEL_SHOT"):
+            GLib.timeout_add(1500, save_shot, self.win, os.environ["PATTERN_PANEL_SHOT"])
 
     def _closed(self, *_):
         self.win = None
