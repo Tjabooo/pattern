@@ -68,7 +68,7 @@ pattern writes the palette to `~/.config/pattern/current/` on every switch. Impo
 | shell / scripts | `. ~/.config/pattern/current/colors.sh` or read `palette.json` |
 | dunst | template rendered to `~/.config/dunst/dunstrc.d/90-pattern.conf` |
 
-Everything else: `pattern adopt FILE` and it is re-rendered on each switch.
+Everything else: `pattern adopt FILE` and it is re-rendered on each switch. Adopt keeps the original as `templates/NAME@THEME`, so going back to that theme restores the file byte for byte.
 `contrib/migrate-deck-rice.py` does all of the above in one go for a Waybar + rofi + eww + hyprlock + dunst rice.
 
 ## Configuration

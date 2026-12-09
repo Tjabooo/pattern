@@ -780,8 +780,9 @@ def apply(theme: Theme, wallpaper: bool = True, quiet: bool = False) -> list[str
     for t in cfg.get("template", []):
         src = exp(t["src"]) if "/" in t["src"] else tdir / t["src"]
         dst = exp(t.get("dst", OUT / Path(t["src"]).name))
+        exact = src.with_name(f"{src.name}@{theme.id}")  # the untouched original for its own theme
         try:
-            write(dst, render(src.read_text(), theme))
+            write(dst, exact.read_bytes() if exact.exists() else render(src.read_text(), theme))
         except Exception as e:
             log(f"template {src.name}: {e}")
 
@@ -1034,6 +1035,7 @@ def inline_vars(text: str, theme: Theme, dialect: str) -> tuple[str, int, list[s
 
 
 def adopt(path: Path, theme: Theme, name: str | None, dst: str | None, inline: str | None = None) -> None:
+    path = path.absolute()
     text = path.read_text()
     if inline:
         if inline not in ("css", "scss"):
@@ -1055,6 +1057,8 @@ def adopt(path: Path, theme: Theme, name: str | None, dst: str | None, inline: s
     if target.exists():
         raise SystemExit(f"pattern: {target} exists; pick another --name")
     target.write_text(tmpl)
+    # the file as it is now stays the exact render for the theme it was made in
+    target.with_name(f"{name}@{theme.id}").write_text(text)
     back = render(tmpl, theme).splitlines()
     diff = sum(1 for x, y in zip(back, text.splitlines()) if x != y)
     if diff:

@@ -133,6 +133,7 @@ def template_into(src: Path, theme, name: str, dst: Path):
     if DRY:
         return
     tf.write_text(tmpl)
+    tf.with_name(f"{name}@{theme.id}").write_text(src.read_text())
     register(name, dst)
 
 
@@ -163,6 +164,7 @@ def hyprlock(theme):
     done.append(f"templates/hyprlock.conf: {n} colours -> tokens" + (f" (kept {', '.join(missed)})" if missed else ""))
     if not DRY:
         (tdir / "hyprlock.conf").write_text(tmpl)
+        (tdir / f"hyprlock.conf@{theme.id}").write_text(t2)
         register("hyprlock.conf", P.OUT / "hyprlock.conf")
     save(p, "# palette + layout: ~/.config/pattern/templates/hyprlock.conf, rendered by pattern (SUPER+ALT+P)\n"
             "source = ~/.config/pattern/current/hyprlock.conf\n", "now sources pattern's render")
