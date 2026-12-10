@@ -107,7 +107,7 @@ Tokens: `bg panel raised line fg subtext dim faint accent accent2 deep soft aler
 plus 16 terminal colours (`[term]`, derived from the palette when left out). Only
 `bg panel line fg dim accent accent2` are required; `light = true` marks a light theme.
 
-Template syntax: `{{token}}` → `#rrggbb`; formats `.hex` (`rrggbb`), `.upper`, `.rgb` (`r, g, b`),
+Template syntax: `{{token}}` → `#rrggbb`; formats `.hex` (`rrggbb`), `.upper`, `.rgb` (`r, g, b`), `.ansi` (`r;g;b`),
 `.rgba:0.5`, `.hypr:ff` (`rgba(rrggbbff)`), `.hexa:cc`, `.hsl`, `.hsla:0.2`; `{{mix(a,b,0.3)}}` mixes
 two tokens (`white` and `black` included).
 

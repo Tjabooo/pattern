@@ -46,6 +46,13 @@ class Templates(unittest.TestCase):
         self.assertEqual(P.render(tmpl, self.ember), src)
         self.assertIn(self.abyss.c["accent"], P.render(tmpl, self.abyss))
 
+    def test_ansi(self):
+        src = '"keys": "38;2;255;140;26", x\x1b[48;2;18;13;10m'
+        tmpl, n, _ = P.templatize(src, self.ember)
+        self.assertEqual(n, 2)
+        self.assertIn("{{accent.ansi}}", tmpl)
+        self.assertEqual(P.render(tmpl, self.ember), src)
+
     def test_inline_css(self):
         out, n, _ = P.inline_vars("a { color: #ff8c1a; background: rgba(18, 13, 10, 0.5); }", self.ember, "css")
         self.assertEqual(out, "a { color: @accent; background: alpha(@bg, 0.5); }")
