@@ -289,7 +289,8 @@ class Panel(Gtk.ApplicationWindow):
         cur = P.current_id()
         if cur in self.cards:
             self.flow.select_child(self.cards[cur])
-            GLib.idle_add(self.cards[cur].grab_focus)
+            # once: grab_focus() returns True, and an idle callback that returns True runs again forever (100 % CPU)
+            GLib.idle_add(lambda card=self.cards[cur]: card.grab_focus() and False)
 
     def load_colors(self):
         f = P.OUT / "colors.css"
