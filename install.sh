@@ -7,6 +7,7 @@ conf="${XDG_CONFIG_HOME:-$HOME/.config}/pattern"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$bin" "$conf/templates" "$apps"
 ln -sfn "$here/pattern" "$bin/pattern"
+ln -sfn "$here/pattern-vivaldi" "$bin/pattern-vivaldi"
 [ -f "$conf/config.toml" ] || { cp "$here/examples/config.toml" "$conf/config.toml"; echo "wrote $conf/config.toml (edit it)"; }
 cat > "$apps/pattern.desktop" <<D
 [Desktop Entry]

@@ -813,6 +813,11 @@ def apply(theme: Theme, wallpaper: bool = True, quiet: bool = False) -> list[str
             rc, out = sh(f"eww -c {shlex.quote(str(d))} reload", env)
             if rc != 0:
                 log(f"eww {d.parent.name}: {out[:120]}")
+    vivaldi = Path(__file__).resolve().with_name("pattern-vivaldi")
+    if "vivaldi" not in rl.get("skip", []) and vivaldi.exists() and (shutil.which("vivaldi") or shutil.which("vivaldi-stable")):
+        rc, out = sh(f"{shlex.quote(sys.executable)} {shlex.quote(str(vivaldi))} apply", env, 30)
+        if rc != 0:
+            log(f"vivaldi: {out[:120]}")
     for cmd in rl.get("commands", []):
         rc, out = sh(cmd, env, 30)
         if rc != 0:

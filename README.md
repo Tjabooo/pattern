@@ -27,6 +27,10 @@ switch several machines at once over SSH.
   hand-tuned shades become a mix of two palette colours (`{{mix(accent,white,0.2)}}`), so a lighter
   orange in an orange theme becomes a lighter blue in a blue one. `--inline css|scss` rewrites GTK
   CSS / SCSS in place as `@accent`, `mix()` and `alpha()` over an imported palette instead.
+- **Vivaldi, live** (`pattern-vivaldi`): the browser gets a "pattern" theme through its own theme
+  engine plus a CSS mod (accent edge on the open tab, sunken address field, your font and corner
+  radius). Started through `pattern-vivaldi launch`, open windows recolour on the spot; otherwise the
+  profile files are updated while Vivaldi is closed.
 - **Several machines**: `pattern set THEME --all` (or ALL MACHINES in the panel) applies it on every
   host in `[hosts]` over SSH.
 - Python 3.11+ standard library only. Optional: PyGObject + GTK4 (panel), numpy + Pillow (recolour).
@@ -50,6 +54,28 @@ pattern random | pattern home # any other theme | back to your own
 pattern adopt ~/.config/cava/config          # make a template out of a config
 pattern adopt ~/.config/myapp/style.css --inline css
 ```
+
+## Vivaldi
+
+```sh
+pattern-vivaldi setup --default-browser   # desktop entry that starts Vivaldi via `launch`, theme the profiles
+pattern-vivaldi launch                    # bind this to your browser key
+pattern-vivaldi import-firefox            # logins, bookmarks and history from your default Firefox profile
+pattern-vivaldi import-firefox --only passwords   # just one kind (passwords,history,bookmarks)
+pattern-vivaldi status
+```
+
+`launch` starts Vivaldi with `--remote-debugging-pipe`: a private DevTools channel on two pipes that only
+the launcher holds (no TCP port). `pattern set` asks it, over a user-only Unix socket in `$XDG_RUNTIME_DIR`,
+to set the theme and reload the CSS mod in every window. Links opened while Vivaldi runs go to the
+running browser as usual. Options live in `[vivaldi]` in `config.toml` (`font`, `radius`, `flags`);
+add your own `*.css` files to `~/.config/pattern/current/vivaldi/` and Vivaldi loads them too.
+
+`import-firefox` uses Vivaldi's importer for bookmarks and history. Vivaldi's importer can't decrypt the
+logins of current Firefox versions, so passwords go another way: the system NSS library (the one Firefox
+uses) decrypts them, and Chromium's password manager stores them through the same call as its "Add
+password" button. Plain text stays in memory and only passes over the private socket and pipe.
+Firefox profiles with a primary password are refused.
 
 ## Hooking a config up
 

@@ -1,0 +1,680 @@
+#!/usr/bin/env python3
+"""pattern-vivaldi: Vivaldi follows the pattern colour scheme, live.
+
+usage:
+  pattern-vivaldi launch [ARGS...]        start Vivaldi (or hand ARGS to the running one). Keeps a private
+                                          DevTools pipe open so a theme switch recolours open windows at once
+  pattern-vivaldi apply                   push the current pattern theme: live when Vivaldi was started by
+                                          `launch`, straight into the profile files when Vivaldi is closed
+  pattern-vivaldi setup [--default-browser]
+                                          desktop entry that starts Vivaldi through `launch` (links from
+                                          other apps too), seed the profiles; optionally make it the default
+  pattern-vivaldi import-firefox [DIR] [--only passwords,history,bookmarks]
+                                          import from a Firefox profile (default: the one Firefox starts
+                                          with). Vivaldi must run via `launch`
+  pattern-vivaldi status
+  pattern-vivaldi screenshot OUT.png      picture of the first window (needs `launch`)
+
+Vivaldi gets a user theme called "pattern" (bg / panel / fg / accent from palette.json) plus a CSS
+modifications folder, ~/.config/pattern/current/vivaldi/, holding pattern.css. Extra *.css files you drop in
+that folder are loaded too.
+
+config (~/.config/pattern/config.toml):
+  [vivaldi]
+  font = "JetBrainsMono Nerd Font"         # interface font; empty = Vivaldi's own
+  radius = 0                               # corner radius in px
+  flags = ["--password-store=gnome-libsecret"]   # extra command-line flags for `launch`
+"""
+from __future__ import annotations
+
+import base64
+import fcntl
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from pathlib import Path
+
+HOME = Path.home()
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+CONF = XDG_CONFIG / "pattern"
+OUT = CONF / "current"
+CSS_DIR = OUT / "vivaldi"
+VIV = XDG_CONFIG / "vivaldi"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+SOCK = Path(os.environ.get("PATTERN_VIVALDI_SOCK") or RUNTIME / "pattern-vivaldi.sock")
+THEME_ID = "pattern"
+UI_MARK = "window.html"  # Vivaldi's own interface is a page with this URL in every window
+
+
+def vivaldi_bin() -> str:
+    env = os.environ.get("PATTERN_VIVALDI_BIN")
+    if env:
+        return env
+    for name in ("vivaldi-stable", "vivaldi"):
+        p = shutil.which(name)
+        if p and Path(p).resolve() != Path(__file__).resolve():
+            return p
+    sys.exit("pattern-vivaldi: vivaldi is not installed")
+
+
+def settings() -> dict:
+    try:
+        cfg = tomllib.loads((CONF / "config.toml").read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        cfg = {}
+    v = cfg.get("vivaldi", {})
+    return {"font": str(v.get("font", "")), "radius": int(v.get("radius", 6)), "flags": list(v.get("flags", []))}
+
+
+# ───────────────────────────── colours ─────────────────────────────
+
+def hx(c: str) -> tuple[int, int, int]:
+    c = c.lstrip("#")
+    return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+
+
+def mix(a: str, b: str, t: float) -> str:
+    x, y = hx(a), hx(b)
+    return "#" + "".join(f"{round(p + (q - p) * t):02x}" for p, q in zip(x, y))
+
+
+def palette() -> dict:
+    try:
+        return json.loads((OUT / "palette.json").read_text())
+    except (OSError, ValueError):
+        sys.exit("pattern-vivaldi: no ~/.config/pattern/current/palette.json (run `pattern set THEME` once)")
+
+
+def theme_json(p: dict, s: dict) -> dict:
+    c = p["colors"]
+    return {
+        "engineVersion": 1, "version": 1, "id": THEME_ID, "name": f"pattern · {p.get('name', p.get('id', ''))}",
+        "colorAccentBg": c["bg"], "colorBg": c["panel"], "colorFg": c["fg"], "colorHighlightBg": c["accent"],
+        "colorWindowBg": c["bg"], "colorPosition": "unified", "contrast": 0,
+        "accentFromPage": False, "accentOnWindow": False, "accentSaturationLimit": 1, "preferSystemAccent": False,
+        "alpha": 1, "blur": 0, "radius": s["radius"], "transparencyTabBar": False, "transparencyTabs": False,
+        "backgroundImage": "", "backgroundPosition": "stretch", "backgroundSource": "", "defaultBackground": "",
+        "simpleScrollbar": True, "url": "",
+    }
+
+
+def theme_css(p: dict, s: dict) -> str:
+    c = p["colors"]
+    light = bool(p.get("light"))
+    hover = mix(c["panel"], c["fg"], 0.06)
+    field = mix(c["bg"], c["panel"], 0.35)
+    sel = mix(c["bg"], c["accent"], 0.32)
+    tokens = "\n".join(f"  --pattern-{k.replace('_', '-')}: {v};" for k, v in sorted(c.items()))
+    font = s["font"].replace('"', "")
+    font_rule = f'  --sansSerifFont: "{font}", sans-serif !important;\n' if font else ""
+    font_css = ("#browser:is(.linux, .win, .mac), #browser:is(.linux, .win, .mac) :is(button, input, select, textarea) "
+                f'{{ font-family: "{font}", sans-serif !important; }}\n') if font else ""
+    r = s["radius"]
+    return f"""/* pattern-vivaldi: {p.get('name', '')} ({p.get('id', '')}). Generated, rewritten on every theme switch.
+   Vivaldi's own theme engine does the base colours (user theme "pattern"); this adds the finish. */
+#browser {{
+{tokens}
+{font_rule}  --colorHighlightFg: {c['on_accent']} !important;
+  --colorBorder: {c['line']} !important;
+  --colorBorderSubtle: {mix(c['line'], c['panel'], 0.5)} !important;
+  --colorBorderIntense: {c['shadow']} !important;
+  --colorSuccessBg: {c['ok']} !important;
+  --colorSuccessFg: {c['on_accent']} !important;
+  --colorWarningBg: {c['warn']} !important;
+  --colorWarningFg: {c['bg'] if not light else c['fg']} !important;
+  --colorErrorBg: {c['alert']} !important;
+  --colorErrorFg: {c['bg'] if not light else '#ffffff'} !important;
+  --radius: {r}px !important;
+  --radiusHalf: {r // 2}px !important;
+  --radiusCap: {r}px !important;
+  --radiusRounded: {min(r, 2)}px !important;
+  --radiusRoundedLess: {r}px !important;
+  --radiusWindow: {r}px !important;
+}}
+{font_css}#browser ::selection {{ background: {sel}; color: {c['fg']}; }}
+
+/* tab strip: the window frame colour; the open tab is cut from the toolbar with an accent edge */
+#browser #tabs-tabbar-container, #browser #tabs-container {{ background: {c['bg']}; }}
+#browser .tab-position .tab {{ color: {c['subtext']}; }}
+#browser .tab-position .tab:not(.active):hover {{ background: {hover}; color: {c['fg']}; }}
+#browser .tab-position .tab.active {{ background: {c['panel']}; color: {c['fg']}; box-shadow: inset 0 2px 0 {c['accent']}; }}
+#browser.tabs-bottom .tab-position .tab.active {{ box-shadow: inset 0 -2px 0 {c['accent']}; }}
+#browser.tabs-left .tab-position .tab.active {{ box-shadow: inset 2px 0 0 {c['accent']}; }}
+#browser.tabs-right .tab-position .tab.active {{ box-shadow: inset -2px 0 0 {c['accent']}; }}
+#browser .tab-position .tab.active .title {{ font-weight: 600; }}
+#browser .tab .tab-header .button-badge, #browser .tab .audioicon {{ color: {c['accent']}; fill: {c['accent']}; }}
+
+/* address field: a sunken well, accent ring while typing */
+#browser .UrlBar-AddressField {{ background: {field} !important; border: 1px solid {c['line']} !important; box-shadow: none !important; }}
+#browser .UrlBar-AddressField:focus-within {{ border-color: {c['accent']} !important; box-shadow: 0 0 0 1px {c['accent']} !important; }}
+#browser .UrlFragment-HostFragment-Basedomain, #browser .UrlFragment-HostFragment-TLD {{ color: {c['fg']} !important; }}
+#browser .UrlFragment-HostFragment-Subdomain, #browser .UrlFragment--Lowlight {{ color: {c['dim']} !important; }}
+#browser .SiteInfoButton.certified {{ color: {c['ok']}; }}
+#browser .SiteInfoButton.insecure {{ color: {c['alert']}; }}
+
+/* toolbars and bars */
+#browser .toolbar-mainbar {{ border-bottom: 1px solid {c['line']}; }}
+#browser .button-toolbar > button:hover, #browser .button-toolbar > .ToolbarButton-Button:hover {{ background: {hover}; }}
+#browser .button-toolbar.button-pressed > button, #browser .button-toolbar > button.button-pressed {{ color: {c['accent']}; }}
+#browser .toolbar-statusbar {{ background: {c['bg']} !important; border-top: 1px solid {c['line']} !important; color: {c['dim']}; }}
+#browser #switch {{ background: {c['bg']}; border-right: 1px solid {c['line']}; }}
+#browser #switch button.active, #browser #switch .button-toolbar.active > button {{ color: {c['accent']}; box-shadow: inset 2px 0 0 {c['accent']}; }}
+#browser #panels-container, #browser .panel-group {{ background: {c['panel']}; }}
+#browser #webview-container {{ background: {c['bg']}; }}
+
+/* menus, popups, the quick command list */
+#browser .menu-wrapper, #browser .menu, #browser .popover, #browser .quick-command-container {{
+  background: {c['panel']} !important; border: 1px solid {c['line']} !important; color: {c['fg']}; }}
+#browser .menu .menu-item:hover, #browser .quick-command.selected {{ background: {c['accent']} !important; color: {c['on_accent']} !important; }}
+
+/* scrollbars in the interface */
+#browser ::-webkit-scrollbar {{ width: 8px; height: 8px; background: transparent; }}
+#browser ::-webkit-scrollbar-thumb {{ background: {c['faint']}; border-radius: {r}px; }}
+#browser ::-webkit-scrollbar-thumb:hover {{ background: {c['accent']}; }}
+"""
+
+
+def write_css(p: dict, s: dict) -> None:
+    CSS_DIR.mkdir(parents=True, exist_ok=True)
+    dst = CSS_DIR / "pattern.css"
+    text = theme_css(p, s)
+    if not dst.exists() or dst.read_text() != text:
+        tmp = dst.with_suffix(".tmp")
+        tmp.write_text(text)
+        tmp.replace(dst)
+
+
+# ───────────────────────────── profiles on disk ─────────────────────────────
+
+def running_pid() -> int | None:
+    try:
+        target = os.readlink(VIV / "SingletonLock")
+    except OSError:
+        return None
+    host, _, pid = target.rpartition("-")
+    if not pid.isdigit():
+        return None
+    if host and host != socket.gethostname():
+        return None
+    return int(pid) if Path(f"/proc/{pid}").exists() else None
+
+
+def profiles() -> list[Path]:
+    if not VIV.is_dir():
+        return []
+    return [d for d in sorted(VIV.iterdir())
+            if (d / "Preferences").is_file() and (d.name == "Default" or d.name.startswith("Profile "))]
+
+
+def seed_profiles(p: dict, s: dict) -> int:
+    """write the theme into every profile. Only while Vivaldi is closed: it rewrites Preferences on exit."""
+    if running_pid():
+        return 0
+    theme = theme_json(p, s)
+    n = 0
+    for d in profiles():
+        f = d / "Preferences"
+        try:
+            prefs = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        v = prefs.setdefault("vivaldi", {})
+        themes = v.setdefault("themes", {})
+        themes["user"] = [t for t in themes.get("user", []) if t.get("id") != THEME_ID] + [theme]
+        themes["current"] = THEME_ID
+        v.setdefault("theme", {}).setdefault("schedule", {})["enabled"] = 0  # 0 = off: no OS light/dark swap
+        v.setdefault("appearance", {})["css_ui_mods_directory"] = str(CSS_DIR)
+        tmp = f.with_name("Preferences.pattern-tmp")
+        tmp.write_text(json.dumps(prefs, separators=(",", ":")))
+        tmp.replace(f)
+        n += 1
+    return n
+
+
+# ───────────────────────────── DevTools pipe ─────────────────────────────
+
+class CDP:
+    """Chrome DevTools Protocol over --remote-debugging-pipe (fd 3 in, fd 4 out, NUL-separated JSON)"""
+
+    def __init__(self, wfd: int, rfd: int):
+        self.w = os.fdopen(wfd, "wb", buffering=0)
+        self.r = os.fdopen(rfd, "rb", buffering=0)
+        self.n = 0
+        self.lock = threading.Lock()
+        self.waiting: dict[int, tuple[threading.Event, list]] = {}
+        self.closed = False
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        buf = b""
+        while True:
+            try:
+                chunk = self.r.read(1 << 16)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                break
+            buf += chunk
+            while b"\0" in buf:
+                raw, buf = buf.split(b"\0", 1)
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                slot = self.waiting.pop(msg.get("id", -1), None)
+                if slot:
+                    slot[1].append(msg)
+                    slot[0].set()
+        self.closed = True
+        for ev, _ in list(self.waiting.values()):
+            ev.set()
+
+    def call(self, method: str, params: dict | None = None, session: str | None = None, timeout: float = 20):
+        if self.closed:
+            raise RuntimeError("Vivaldi has closed")
+        ev, box = threading.Event(), []
+        with self.lock:
+            self.n += 1
+            i = self.n
+            self.waiting[i] = (ev, box)
+            msg = {"id": i, "method": method, "params": params or {}}
+            if session:
+                msg["sessionId"] = session
+            self.w.write(json.dumps(msg).encode() + b"\0")
+        if not ev.wait(timeout) or not box:
+            self.waiting.pop(i, None)
+            raise RuntimeError(f"{method}: no answer")
+        if "error" in box[0]:
+            raise RuntimeError(f"{method}: {box[0]['error'].get('message')}")
+        return box[0].get("result", {})
+
+    def ui_targets(self) -> list[str]:
+        infos = self.call("Target.getTargets")["targetInfos"]
+        return [t["targetId"] for t in infos if UI_MARK in t.get("url", "") and t.get("type") in ("page", "app")]
+
+    def eval_ui(self, expr: str, first_only: bool = False, timeout: float = 20) -> list:
+        out = []
+        for tid in self.ui_targets()[:1] if first_only else self.ui_targets():
+            sid = self.call("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"]
+            try:
+                r = self.call("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True},
+                              session=sid, timeout=timeout)
+                out.append(r.get("result", {}).get("value", r.get("exceptionDetails", {}).get("text")))
+            finally:
+                try:
+                    self.call("Target.detachFromTarget", {"sessionId": sid})
+                except RuntimeError:
+                    pass
+        return out
+
+
+APPLY_JS = """(async () => {
+  const T = %s;
+  const P = vivaldi.prefs;
+  const user = ((await P.get("vivaldi.themes.user")).value || []).filter(t => t.id !== T.id);
+  await P.set({path: "vivaldi.themes.user", value: [...user, T]});
+  await P.set({path: "vivaldi.theme.schedule.enabled", value: "off"});
+  await P.set({path: "vivaldi.themes.current", value: T.id});
+  await P.set({path: "vivaldi.appearance.css_ui_mods_directory", value: %s});
+  for (const l of document.querySelectorAll('link[href^="chrome://vivaldi-data/css-mods/css"]')) {
+    const n = l.cloneNode();
+    n.href = "chrome://vivaldi-data/css-mods/css?t=" + Date.now();
+    n.onload = () => l.remove();
+    l.after(n);
+  }
+  return "ok";
+})()"""
+
+IMPORT_JS = """(async () => {
+  const want = %s, types = %s;
+  const I = vivaldi.importData;
+  const src = (await I.getProfiles()).find(p => p.import_type === "firefox");
+  if (!src) return "Vivaldi found no Firefox profiles";
+  // a profile Vivaldi found itself, or any folder (what the dialog's folder picker does)
+  const up = (src.UserProfiles || []).find(u => u.profilePath === want) || {profileName: "", profilePath: want};
+  const log = [];
+  return await new Promise(done => {
+    const item = kind => (...a) => log.push(kind + " " + JSON.stringify(a));
+    const ended = item("ended"), failed = item("FAILED");
+    I.onImportItemEnded.addListener(ended);
+    I.onImportItemFailed.addListener(failed);
+    const end = () => {
+      I.onImportEnded.removeListener(end);
+      I.onImportItemEnded.removeListener(ended);
+      I.onImportItemFailed.removeListener(failed);
+      done(log.join("\\n") || "done");
+    };
+    I.onImportEnded.addListener(end);
+    I.startImport(up.index ?? src.index, up.profileName, Object.assign({history: false, favorites: false,
+      passwords: false, notes: false, speeddial: false, extensions: false, tabs: false}, types), "", up.profilePath, () => {});
+  });
+})()"""
+
+
+ADD_PASSWORDS_JS = r"""(async () => {
+  const L = %s;
+  await vivaldi.savedpasswords.createDelegate();
+  const P = chrome.passwordsPrivate;
+  // entries with an empty password (what Vivaldi's own Firefox importer leaves behind) make way for the real one
+  const have = await vivaldi.savedpasswords.getList();
+  const key = (o, u) => o.replace(/\/+$/, "") + "\n" + u;
+  const empty = new Set(have.filter(x => !x.password).map(x => key(x.origin, x.username)));
+  const stale = (await P.getSavedPasswordList()).filter(x => empty.size &&
+    (x.affiliatedDomains || []).some(d => empty.has(key(d.signonRealm || "", x.username)) || empty.has(key(d.url || "", x.username))));
+  for (const x of stale) { try { await P.removeCredential(x.id, x.storedIn); } catch (e) {} }
+  let added = 0, dupes = 0;
+  const failed = [];
+  for (const l of L) {
+    try { await P.addPassword({url: l.url, username: l.username, password: l.password, note: "", useAccountStore: false}); added++; }
+    catch (e) { if (/exist/i.test(e.message)) dupes++; else failed.push(l.url + ": " + e.message); }
+  }
+  return "passwords: " + added + " added, " + dupes + " already there" + (stale.length ? ", " + stale.length + " empty replaced" : "")
+    + (failed.length ? ", " + failed.length + " FAILED\n" + failed.join("\n") : "");
+})()"""
+
+
+def firefox_logins(prof: Path) -> list[dict]:
+    """decrypt a Firefox profile's saved logins with the system NSS (what Firefox itself uses)"""
+    import base64
+    import ctypes
+
+    class Item(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_uint), ("data", ctypes.c_void_p), ("len", ctypes.c_uint)]
+
+    try:
+        nss = ctypes.CDLL("libnss3.so")
+    except OSError:
+        sys.exit("pattern-vivaldi: libnss3 not found (it comes with Firefox / the nss package)")
+    nss.NSS_Init.argtypes = [ctypes.c_char_p]
+    nss.PK11_GetInternalKeySlot.restype = ctypes.c_void_p
+    nss.PK11_NeedLogin.argtypes = [ctypes.c_void_p]
+    nss.PK11_CheckUserPassword.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    nss.PK11SDR_Decrypt.argtypes = [ctypes.POINTER(Item), ctypes.POINTER(Item), ctypes.c_void_p]
+    nss.SECITEM_ZfreeItem.argtypes = [ctypes.POINTER(Item), ctypes.c_int]
+    if nss.NSS_Init(b"sql:" + str(prof).encode()) != 0:
+        sys.exit(f"pattern-vivaldi: NSS could not open {prof} (close Firefox and try again)")
+    try:
+        slot = nss.PK11_GetInternalKeySlot()
+        if nss.PK11_NeedLogin(slot) and nss.PK11_CheckUserPassword(slot, b"") != 0:
+            sys.exit("pattern-vivaldi: this Firefox profile has a primary password; remove it in Firefox first")
+
+        def dec(b64: str) -> str | None:
+            raw = base64.b64decode(b64)
+            buf = ctypes.create_string_buffer(raw, len(raw))
+            src, out = Item(0, ctypes.cast(buf, ctypes.c_void_p), len(raw)), Item(0, None, 0)
+            if nss.PK11SDR_Decrypt(ctypes.byref(src), ctypes.byref(out), None) != 0:
+                return None
+            text = ctypes.string_at(out.data, out.len).decode("utf-8", "replace")
+            nss.SECITEM_ZfreeItem(ctypes.byref(out), 0)
+            return text
+
+        logins = []
+        for x in json.loads((prof / "logins.json").read_text()).get("logins", []):
+            host = x.get("hostname") or ""
+            if x.get("deleted") or not host.startswith(("https://", "http://")):
+                continue
+            user, pw = dec(x.get("encryptedUsername", "")), dec(x.get("encryptedPassword", ""))
+            if pw:
+                logins.append({"url": host, "username": user or "", "password": pw})
+        return logins
+    finally:
+        nss.NSS_Shutdown()
+
+
+def apply_live(cdp: CDP) -> str:
+    s = settings()
+    p = palette()
+    write_css(p, s)
+    res = cdp.eval_ui(APPLY_JS % (json.dumps(theme_json(p, s)), json.dumps(str(CSS_DIR))))
+    return f"live: {len(res)} window(s) -> {p.get('id')}" if res else "no windows open"
+
+
+def serve(cdp: CDP, proc: subprocess.Popen) -> None:
+    try:
+        SOCK.unlink()
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old = os.umask(0o177)
+    srv.bind(str(SOCK))
+    os.umask(old)
+    srv.listen(4)
+    srv.settimeout(1)
+    while proc.poll() is None and not cdp.closed:
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        with conn:
+            conn.settimeout(5)
+            try:
+                req = json.loads(conn.makefile().readline() or "{}")
+                cmd = req.get("cmd")
+                if cmd == "apply":
+                    reply = apply_live(cdp)
+                elif cmd == "import-firefox":
+                    conn.settimeout(None)
+                    reply = "\n".join(map(str, cdp.eval_ui(IMPORT_JS % (json.dumps(req["path"]), json.dumps(req["types"])), first_only=True,
+                                                           timeout=900)))
+                elif cmd == "add-passwords":
+                    conn.settimeout(None)
+                    reply = str(cdp.eval_ui(ADD_PASSWORDS_JS % json.dumps(req["logins"]), first_only=True,
+                                            timeout=900)[0])
+                elif cmd == "ping":
+                    reply = f"pid {proc.pid}"
+                elif cmd == "screenshot":  # the interface of the first window, for docs and checks
+                    tid = cdp.ui_targets()[0]
+                    sid = cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"]
+                    data = cdp.call("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True}, session=sid)["data"]
+                    cdp.call("Target.detachFromTarget", {"sessionId": sid})
+                    Path(req["path"]).write_bytes(base64.b64decode(data))
+                    reply = req["path"]
+                elif cmd == "targets":
+                    reply = json.dumps([(t.get("type"), t.get("url", "")[:90])
+                                        for t in cdp.call("Target.getTargets")["targetInfos"]])
+                else:
+                    reply = f"unknown command {cmd!r}"
+            except Exception as e:  # keep serving: one bad request must not end the session
+                reply = f"error: {e}"
+            try:
+                conn.sendall((json.dumps({"reply": reply}) + "\n").encode())
+            except OSError:
+                pass
+    srv.close()
+    try:
+        SOCK.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def ask(cmd: dict, timeout: float | None = 10) -> str | None:
+    """None = no `launch` session is listening"""
+    if not SOCK.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(SOCK))
+        s.sendall((json.dumps(cmd) + "\n").encode())
+        line = s.makefile().readline()
+    except (OSError, socket.timeout):
+        return None
+    finally:
+        s.close()
+    try:
+        return json.loads(line)["reply"]
+    except (ValueError, KeyError):
+        return None
+
+
+# ───────────────────────────── commands ─────────────────────────────
+
+def cmd_launch(args: list[str]) -> int:
+    viv = vivaldi_bin()
+    if running_pid():  # hand the URLs/flags to the running browser, like a plain `vivaldi URL` does
+        os.execv(viv, [viv, *args])
+    s = settings()
+    p = palette()
+    write_css(p, s)
+    seed_profiles(p, s)
+    r_in, w_in = os.pipe()    # we write, Vivaldi reads on fd 3
+    r_out, w_out = os.pipe()  # Vivaldi writes on fd 4, we read
+    # move the child's ends above 9 so the shell's 3/4 redirections cannot close them
+    hi_in, hi_out = fcntl.fcntl(r_in, fcntl.F_DUPFD, 10), fcntl.fcntl(w_out, fcntl.F_DUPFD, 10)
+    os.close(r_in)
+    os.close(w_out)
+    r_in, w_out = hi_in, hi_out
+    shim = f'exec 3<&{r_in} 4>&{w_out} {r_in}<&- {w_out}>&-; exec "$0" "$@"'
+    proc = subprocess.Popen(["sh", "-c", shim, viv, "--remote-debugging-pipe", *s["flags"], *args],
+                            pass_fds=(r_in, w_out))
+    os.close(r_in)
+    os.close(w_out)
+    cdp = CDP(w_in, r_out)
+
+    def first_apply() -> None:  # a brand-new profile has no Preferences to seed: theme it once it is up
+        for _ in range(60):
+            try:
+                if cdp.ui_targets():
+                    time.sleep(1)
+                    apply_live(cdp)
+                    return
+            except RuntimeError:
+                pass
+            time.sleep(0.5)
+
+    threading.Thread(target=first_apply, daemon=True).start()
+    serve(cdp, proc)
+    return proc.wait()
+
+
+def cmd_apply() -> int:
+    s = settings()
+    p = palette()
+    write_css(p, s)
+    reply = ask({"cmd": "apply"}, timeout=30)
+    if reply is not None:
+        print(f"vivaldi: {reply}")
+        return 0 if not reply.startswith("error") else 1
+    if running_pid():
+        print("vivaldi: running without `pattern-vivaldi launch`: new windows get the colours, the rest on restart")
+        return 0
+    n = seed_profiles(p, s)
+    print(f"vivaldi: closed, {n} profile(s) updated")
+    return 0
+
+
+def cmd_setup(args: list[str]) -> int:
+    me = Path(__file__).resolve()
+    apps = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "applications"
+    src = Path("/usr/share/applications/vivaldi-stable.desktop")
+    if not src.exists():
+        sys.exit(f"pattern-vivaldi: {src} missing (is Vivaldi installed?)")
+    lines = []
+    for line in src.read_text().splitlines():
+        if line.startswith("Exec="):
+            rest = line[5:].split(None, 1)
+            line = f"Exec={me} launch" + (f" {rest[1]}" if len(rest) > 1 else "")
+        lines.append(line)
+    apps.mkdir(parents=True, exist_ok=True)
+    (apps / src.name).write_text("\n".join(lines) + "\n")
+    print(f"wrote {apps / src.name} (starts Vivaldi through pattern-vivaldi)")
+    s = settings()
+    p = palette()
+    write_css(p, s)
+    if running_pid():
+        print("Vivaldi is running: close it and run `pattern-vivaldi apply` (or start it with `pattern-vivaldi launch`)")
+    else:
+        print(f"{seed_profiles(p, s)} profile(s) themed")
+    if "--default-browser" in args:
+        subprocess.run(["xdg-settings", "set", "default-web-browser", src.name], check=False)
+        for mime in ("x-scheme-handler/http", "x-scheme-handler/https", "text/html", "application/xhtml+xml"):
+            subprocess.run(["xdg-mime", "default", src.name, mime], check=False)
+        print("default browser: Vivaldi")
+    return 0
+
+
+def default_firefox_profile() -> Path | None:
+    for base in (HOME / ".mozilla/firefox", XDG_CONFIG / "mozilla/firefox"):
+        ini = base / "installs.ini"
+        if ini.exists():
+            for line in ini.read_text().splitlines():
+                if line.startswith("Default="):
+                    return base / line.split("=", 1)[1]
+    return None
+
+
+def cmd_import_firefox(args: list[str]) -> int:
+    kinds = {"passwords", "history", "bookmarks"}
+    if "--only" in args:
+        i = args.index("--only")
+        kinds = set(args[i + 1].split(",")) if i + 1 < len(args) else set()
+        args = args[:i] + args[i + 2:]
+        if not kinds or kinds - {"passwords", "history", "bookmarks"}:
+            sys.exit("pattern-vivaldi: --only takes passwords,history,bookmarks")
+    prof = Path(args[0]).expanduser() if args else default_firefox_profile()
+    if not prof or not (prof / "logins.json").exists() and not (prof / "places.sqlite").exists():
+        sys.exit(f"pattern-vivaldi: no Firefox profile at {prof}")
+    if ask({"cmd": "ping"}) is None:
+        sys.exit("pattern-vivaldi: start Vivaldi with `pattern-vivaldi launch` first")
+    out = []
+    if kinds & {"history", "bookmarks"}:
+        out.append(ask({"cmd": "import-firefox", "path": str(prof),
+                        "types": {"history": "history" in kinds, "favorites": "bookmarks" in kinds}}, timeout=None))
+    if "passwords" in kinds and (prof / "logins.json").exists():
+        # Vivaldi's own Firefox importer cannot decrypt current Firefox logins: decrypt them here with NSS
+        # and hand them to Chromium's password manager (same call as its "Add password" button). The
+        # plain text only travels in memory, over the user-only socket and the DevTools pipe.
+        logins = firefox_logins(prof)
+        out.append(f"logins in Firefox: {len(logins)}")
+        out.append(ask({"cmd": "add-passwords", "logins": logins}, timeout=None))
+        logins.clear()
+    reply = "\n".join(str(x) for x in out)
+    print(reply)
+    return 0 if None not in out and "FAILED" not in reply and "error" not in reply else 1
+
+
+def cmd_status() -> int:
+    pid = running_pid()
+    live = ask({"cmd": "ping"})
+    print(f"vivaldi: {'running (pid ' + str(pid) + ')' if pid else 'closed'}; "
+          f"live channel: {'yes, ' + live if live else 'no'}; css: {CSS_DIR / 'pattern.css'}")
+    for d in profiles():
+        try:
+            v = json.loads((d / "Preferences").read_text()).get("vivaldi", {})
+        except (OSError, ValueError):
+            continue
+        print(f"  {d.name}: theme {v.get('themes', {}).get('current', '?')}, "
+              f"css {v.get('appearance', {}).get('css_ui_mods_directory', '-')}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "launch":
+        return cmd_launch(rest)
+    if cmd == "apply":
+        return cmd_apply()
+    if cmd == "setup":
+        return cmd_setup(rest)
+    if cmd == "import-firefox":
+        return cmd_import_firefox(rest)
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "screenshot" and rest:
+        print(ask({"cmd": "screenshot", "path": str(Path(rest[0]).resolve())}, timeout=30))
+        return 0
+    print(f"pattern-vivaldi: unknown command {cmd!r} (see --help)", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

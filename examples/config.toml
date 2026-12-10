@@ -29,7 +29,13 @@ dst = "~/.config/dunst/dunstrc.d/90-pattern.conf"
 eww = ["~/.config/eww"]                   # `eww reload` for each config dir whose daemon is up
 commands = []                             # shell commands run after every switch
 background = []                           # slow ones, run detached ({{tokens}} allowed)
-# skip = ["kitty"]                        # built-in reloads to leave out: waybar, dunst, kitty
+# skip = ["kitty"]                        # built-in reloads to leave out: waybar, dunst, kitty, vivaldi
+
+# Vivaldi (pattern-vivaldi): its own theme + a CSS mod follow every switch, live when started via `pattern-vivaldi launch`
+# [vivaldi]
+# font = "JetBrainsMono Nerd Font"         # interface font (empty = Vivaldi's own)
+# radius = 0                               # corner radius, px (default 6)
+# flags = ["--password-store=gnome-libsecret"]   # extra flags for `pattern-vivaldi launch`
 
 # `pattern set THEME --all` (and the panel's ALL MACHINES) runs `pattern set` on these over SSH
 [hosts]

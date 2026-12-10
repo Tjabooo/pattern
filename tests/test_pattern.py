@@ -53,5 +53,27 @@ class Templates(unittest.TestCase):
         self.assertEqual(out, "a { color: $accent; }")
 
 
+_vl = importlib.machinery.SourceFileLoader("pattern_vivaldi", str(ROOT / "pattern-vivaldi"))
+_vs = importlib.util.spec_from_loader("pattern_vivaldi", _vl)
+V = importlib.util.module_from_spec(_vs)
+_vl.exec_module(V)
+
+
+class Vivaldi(unittest.TestCase):
+    def test_theme_and_css(self):
+        s = {"font": "JetBrainsMono Nerd Font", "radius": 0, "flags": []}
+        for t in P.all_themes():
+            p = __import__("json").loads(P.out_json(t))
+            th = V.theme_json(p, s)
+            self.assertEqual(th["id"], V.THEME_ID)
+            self.assertEqual(th["colorHighlightBg"], t.c["accent"])
+            css = V.theme_css(p, s)
+            self.assertEqual(css.count("{"), css.count("}"), t.id)
+            self.assertIn(t.c["accent"], css)
+            self.assertIn('"JetBrainsMono Nerd Font"', css)
+        self.assertNotIn("font-family", V.theme_css(p, {"font": "", "radius": 6, "flags": []}).split("*/", 1)[1]
+                         .replace("--sansSerifFont", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
