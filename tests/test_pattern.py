@@ -82,5 +82,20 @@ class Vivaldi(unittest.TestCase):
                          .replace("--sansSerifFont", ""))
 
 
+    def test_prefs_seed(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            V.VIV = Path(d)
+            (Path(d) / "Default").mkdir()
+            (Path(d) / "Default" / "Preferences").write_text('{"vivaldi": {"tabs": {"x": 1}}}')
+            p = json.loads(P.out_json(P.all_themes()[0]))
+            s = {"font": "", "radius": 0, "flags": [], "live": False,
+                 "prefs": {"vivaldi.tabs.activation.on_close": 2, "vivaldi.tabs.cycle_by_recent_order": False}}
+            self.assertEqual(V.seed_profiles(p, s), 1)
+            out = json.loads((Path(d) / "Default" / "Preferences").read_text())["vivaldi"]
+            self.assertEqual(out["tabs"], {"x": 1, "activation": {"on_close": 2}, "cycle_by_recent_order": False})
+            self.assertEqual(out["themes"]["current"], V.THEME_ID)
+
+
 if __name__ == "__main__":
     unittest.main()
