@@ -1,0 +1,18 @@
+name = "Vesper"
+blurb = "Lilin's evening phase: plum dusk, rose red and mauve"
+order = 9
+[colors]
+# from Lilin's Vesper phase (public/phase.js)
+bg = "#160b14"
+panel = "#21121e"
+raised = "#2d1929"
+line = "#45273e"
+fg = "#f6ecf1"
+subtext = "#c4aab8"
+dim = "#8a6f7f"
+accent = "#d2405c"
+accent2 = "#d4a3cb"
+alert = "#ff9b85"
+ok = "#9fd3a2"
+info = "#a9b8e6"
+on_accent = "#ffffff"

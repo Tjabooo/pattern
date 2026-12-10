@@ -13,7 +13,7 @@ switch several machines at once over SSH.
 
 ## Features
 
-- **17 themes**: Ember, Neon, Dogma, Pattern Blue, SEELE, Unit-01, Sakura, Matcha, Abyss, Glacier,
+- **18 themes**: Ember, Neon, Dogma, Vesper, Pattern Blue, SEELE, Unit-01, Sakura, Matcha, Abyss, Glacier,
   Tokyo-3, Copper, Coral, Mint Chip, Merlot, Graphite and Paper (light). A theme is a small TOML
   file; drop your own in `~/.config/pattern/themes/`.
 - **The panel** (`pattern panel`, GTK4): every theme drawn as a mini desktop, click to apply, the
