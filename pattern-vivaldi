@@ -609,6 +609,16 @@ def default_firefox_profile() -> Path | None:
     return None
 
 
+def firefox_running(prof: Path) -> bool:
+    """Firefox's profile lock is a symlink "IP:+PID"; a live PID means the profile is open"""
+    try:
+        target = os.readlink(prof / "lock")
+    except OSError:
+        return False
+    pid = target.rpartition("+")[2]
+    return pid.isdigit() and Path(f"/proc/{pid}").exists()
+
+
 def cmd_import_firefox(args: list[str]) -> int:
     kinds = {"passwords", "history", "bookmarks"}
     if "--only" in args:
@@ -623,6 +633,10 @@ def cmd_import_firefox(args: list[str]) -> int:
     if ask({"cmd": "ping"}) is None:
         sys.exit("pattern-vivaldi: start Vivaldi with `pattern-vivaldi launch` first")
     out = []
+    if kinds & {"history", "bookmarks"} and firefox_running(prof):
+        # Firefox keeps places.sqlite exclusively locked: Vivaldi's importer would wait forever
+        sys.exit("pattern-vivaldi: close Firefox first (it locks its history); passwords alone work with "
+                 "`--only passwords`")
     if kinds & {"history", "bookmarks"}:
         out.append(ask({"cmd": "import-firefox", "path": str(prof),
                         "types": {"history": "history" in kinds, "favorites": "bookmarks" in kinds}}, timeout=None))
