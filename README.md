@@ -27,10 +27,10 @@ switch several machines at once over SSH.
   hand-tuned shades become a mix of two palette colours (`{{mix(accent,white,0.2)}}`), so a lighter
   orange in an orange theme becomes a lighter blue in a blue one. `--inline css|scss` rewrites GTK
   CSS / SCSS in place as `@accent`, `mix()` and `alpha()` over an imported palette instead.
-- **Vivaldi, live** (`pattern-vivaldi`): the browser gets a "pattern" theme through its own theme
-  engine plus a CSS mod (accent edge on the open tab, sunken address field, your font and corner
-  radius). Started through `pattern-vivaldi launch`, open windows recolour on the spot; otherwise the
-  profile files are updated while Vivaldi is closed.
+- **Vivaldi** (`pattern-vivaldi`): the browser gets a "pattern" theme through its own theme engine
+  plus a CSS mod (accent edge on the open tab, sunken address field, your font and corner radius),
+  written into the profile every time `pattern-vivaldi launch` starts it. Optional `--live` mode
+  recolours open windows on the spot, at the price of Google sign-in (see below).
 - **Several machines**: `pattern set THEME --all` (or ALL MACHINES in the panel) applies it on every
   host in `[hosts]` over SSH.
 - Python 3.11+ standard library only. Optional: PyGObject + GTK4 (panel), numpy + Pillow (recolour).
@@ -60,16 +60,24 @@ pattern adopt ~/.config/myapp/style.css --inline css
 ```sh
 pattern-vivaldi setup --default-browser   # desktop entry that starts Vivaldi via `launch`, theme the profiles
 pattern-vivaldi launch                    # bind this to your browser key
+pattern-vivaldi launch --live             # with the DevTools channel (needed by import-firefox)
 pattern-vivaldi import-firefox            # logins, bookmarks and history from your default Firefox profile
 pattern-vivaldi import-firefox --only passwords   # just one kind (passwords,history,bookmarks)
 pattern-vivaldi status
 ```
 
-`launch` starts Vivaldi with `--remote-debugging-pipe`: a private DevTools channel on two pipes that only
-the launcher holds (no TCP port). `pattern set` asks it, over a user-only Unix socket in `$XDG_RUNTIME_DIR`,
-to set the theme and reload the CSS mod in every window. Links opened while Vivaldi runs go to the
-running browser as usual. Options live in `[vivaldi]` in `config.toml` (`font`, `radius`, `flags`);
-add your own `*.css` files to `~/.config/pattern/current/vivaldi/` and Vivaldi loads them too.
+`launch` writes the current theme into every Vivaldi profile and starts Vivaldi; a theme switch
+reaches Vivaldi on its next start (new windows pick up the CSS part right away). Links opened while
+Vivaldi runs go to the running browser as usual. Options live in `[vivaldi]` in `config.toml` (`font`,
+`radius`, `flags`, `live`); add your own `*.css` files to `~/.config/pattern/current/vivaldi/` and
+Vivaldi loads them too.
+
+`launch --live` (or `live = true`) also opens a private DevTools channel (`--remote-debugging-pipe`,
+two pipes only the launcher holds, no TCP port) and `pattern set` recolours open windows through it.
+Websites can tell a browser with an open DevTools channel apart: **Google refuses to sign in** ("This
+browser or app may not be secure") and bot checks get stricter, even with
+`--disable-blink-features=AutomationControlled`. So it's off by default; `import-firefox` needs it
+for the duration of the import.
 
 `import-firefox` uses Vivaldi's importer for bookmarks and history. Vivaldi's importer can't decrypt the
 logins of current Firefox versions, so passwords go another way: the system NSS library (the one Firefox

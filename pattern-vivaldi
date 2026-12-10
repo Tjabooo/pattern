@@ -2,8 +2,11 @@
 """pattern-vivaldi: Vivaldi follows the pattern colour scheme, live.
 
 usage:
-  pattern-vivaldi launch [ARGS...]        start Vivaldi (or hand ARGS to the running one). Keeps a private
-                                          DevTools pipe open so a theme switch recolours open windows at once
+  pattern-vivaldi launch [--live] [ARGS...]
+                                          start Vivaldi themed (or hand ARGS to the running one). --live (or
+                                          live = true) keeps a private DevTools pipe open so theme switches
+                                          recolour open windows at once, but Google sign-in and bot checks
+                                          then refuse the browser: use it for imports, not every day
   pattern-vivaldi apply                   push the current pattern theme: live when Vivaldi was started by
                                           `launch`, straight into the profile files when Vivaldi is closed
   pattern-vivaldi setup [--default-browser]
@@ -24,6 +27,7 @@ config (~/.config/pattern/config.toml):
   font = "JetBrainsMono Nerd Font"         # interface font; empty = Vivaldi's own
   radius = 0                               # corner radius in px
   flags = ["--password-store=gnome-libsecret"]   # extra command-line flags for `launch`
+  live = false                             # true = DevTools pipe for live switching (breaks Google sign-in)
 """
 from __future__ import annotations
 
@@ -69,7 +73,8 @@ def settings() -> dict:
     except (OSError, tomllib.TOMLDecodeError):
         cfg = {}
     v = cfg.get("vivaldi", {})
-    return {"font": str(v.get("font", "")), "radius": int(v.get("radius", 6)), "flags": list(v.get("flags", []))}
+    return {"font": str(v.get("font", "")), "radius": int(v.get("radius", 6)), "flags": list(v.get("flags", [])),
+            "live": bool(v.get("live", False))}
 
 
 # ───────────────────────────── colours ─────────────────────────────
@@ -520,9 +525,15 @@ def cmd_launch(args: list[str]) -> int:
     if running_pid():  # hand the URLs/flags to the running browser, like a plain `vivaldi URL` does
         os.execv(viv, [viv, *args])
     s = settings()
+    live = s["live"] or "--live" in args
+    args = [a for a in args if a != "--live"]
     p = palette()
     write_css(p, s)
     seed_profiles(p, s)
+    if not live:
+        # a plain browser: sites (Google sign-in, bot checks) refuse browsers with a DevTools channel open,
+        # so by default the theme is written into the profile here and Vivaldi picks it up on every start
+        os.execv(viv, [viv, *s["flags"], *args])
     r_in, w_in = os.pipe()    # we write, Vivaldi reads on fd 3
     r_out, w_out = os.pipe()  # Vivaldi writes on fd 4, we read
     # move the child's ends above 9 so the shell's 3/4 redirections cannot close them
@@ -562,7 +573,7 @@ def cmd_apply() -> int:
         print(f"vivaldi: {reply}")
         return 0 if not reply.startswith("error") else 1
     if running_pid():
-        print("vivaldi: running without `pattern-vivaldi launch`: new windows get the colours, the rest on restart")
+        print("vivaldi: running: the new theme applies on its next start (new windows get the CSS part now)")
         return 0
     n = seed_profiles(p, s)
     print(f"vivaldi: closed, {n} profile(s) updated")
@@ -631,7 +642,7 @@ def cmd_import_firefox(args: list[str]) -> int:
     if not prof or not (prof / "logins.json").exists() and not (prof / "places.sqlite").exists():
         sys.exit(f"pattern-vivaldi: no Firefox profile at {prof}")
     if ask({"cmd": "ping"}) is None:
-        sys.exit("pattern-vivaldi: start Vivaldi with `pattern-vivaldi launch` first")
+        sys.exit("pattern-vivaldi: close Vivaldi and start it with `pattern-vivaldi launch --live` first")
     out = []
     if kinds & {"history", "bookmarks"} and firefox_running(prof):
         # Firefox keeps places.sqlite exclusively locked: Vivaldi's importer would wait forever
