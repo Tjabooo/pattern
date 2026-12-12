@@ -29,6 +29,8 @@ config (~/.config/pattern/config.toml):
   flags = ["--password-store=gnome-libsecret"]   # extra command-line flags for `launch`
   live = false                             # true = DevTools pipe for live switching (breaks Google sign-in)
 
+  A theme file can override font and radius for itself with its own [vivaldi] table.
+
   [vivaldi.prefs]                          # any Vivaldi preference, written at every `launch` (enums as numbers)
   "vivaldi.tabs.activation.on_close" = 2   # after closing a tab: 0 last used, 1 left, 2 right
 """
@@ -75,7 +77,12 @@ def settings() -> dict:
         cfg = tomllib.loads((CONF / "config.toml").read_text())
     except (OSError, tomllib.TOMLDecodeError):
         cfg = {}
-    v = cfg.get("vivaldi", {})
+    v = dict(cfg.get("vivaldi", {}))
+    try:  # a theme may bring its own font / radius ([vivaldi] in the theme file)
+        own = json.loads((OUT / "palette.json").read_text()).get("vivaldi", {})
+        v.update({k: own[k] for k in ("font", "radius") if k in own})
+    except (OSError, ValueError):
+        pass
     return {"font": str(v.get("font", "")), "radius": int(v.get("radius", 6)), "flags": list(v.get("flags", [])),
             "live": bool(v.get("live", False)), "prefs": dict(v.get("prefs", {}))}
 

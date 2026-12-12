@@ -50,6 +50,7 @@ pattern panel                 # the picker (bind it: SUPER+ALT+P)
 pattern list                  # themes, * = active
 pattern set abyss             # apply here
 pattern set abyss --all       # apply on every machine in [hosts]
+pattern set abyss --no-wallpaper --skip hyprland,kitty,background   # leave some steps out this once
 pattern random | pattern home # any other theme | back to your own
 pattern adopt ~/.config/cava/config          # make a template out of a config
 pattern adopt ~/.config/myapp/style.css --inline css
@@ -69,7 +70,7 @@ pattern-vivaldi status
 `launch` writes the current theme into every Vivaldi profile and starts Vivaldi; a theme switch
 reaches Vivaldi on its next start (new windows pick up the CSS part right away). Links opened while
 Vivaldi runs go to the running browser as usual. Options live in `[vivaldi]` in `config.toml` (`font`,
-`radius`, `flags`, `live`); add your own `*.css` files to `~/.config/pattern/current/vivaldi/` and
+`radius`, `flags`, `live`); a theme file can bring its own `[vivaldi]` `font` and `radius`. Add your own `*.css` files to `~/.config/pattern/current/vivaldi/` and
 Vivaldi loads them too.
 
 `launch --live` (or `live = true`) also opens a private DevTools channel (`--remote-debugging-pipe`,
@@ -113,7 +114,9 @@ Everything else: `pattern adopt FILE` and it is re-rendered on each switch. Adop
 
 Tokens: `bg panel raised line fg subtext dim faint accent accent2 deep soft alert ok warn info on_accent shadow`,
 plus 16 terminal colours (`[term]`, derived from the palette when left out). Only
-`bg panel line fg dim accent accent2` are required; `light = true` marks a light theme.
+`bg panel line fg dim accent accent2` are required; `light = true` marks a light theme. An optional
+`[vivaldi]` table (`font`, `radius`) overrides the config's for that theme. A template next to a file
+named `<template>@<theme>` uses that file as-is for that theme.
 
 Template syntax: `{{token}}` → `#rrggbb`; formats `.hex` (`rrggbb`), `.upper`, `.rgb` (`r, g, b`), `.ansi` (`r;g;b`),
 `.rgba:0.5`, `.hypr:ff` (`rgba(rrggbbff)`), `.hexa:cc`, `.hsl`, `.hsla:0.2`; `{{mix(a,b,0.3)}}` mixes

@@ -4,6 +4,10 @@ All notable changes to this project are listed here ([Keep a Changelog](https://
 
 ## [Unreleased]
 
+- `pattern set --skip a,b`: leave reload steps out for one switch (wallpaper, hyprland, waybar, dunst,
+  kitty, eww, vivaldi, commands, background). Used by other desktops that own some of those, like orchard.
+- A theme file's `[vivaldi]` table (`font`, `radius`) overrides the config for that theme (in `palette.json`).
+
 - `pattern-vivaldi launch` starts a plain Vivaldi by default: Google sign-in refused browsers with the live
   DevTools pipe open. Live switching is opt-in (`--live` / `live = true`).
 

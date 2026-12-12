@@ -7,7 +7,9 @@ renders your own templates, recolors the wallpaper and reloads what is running.
 
   pattern list                    themes (* = active)
   pattern current                 active theme id
-  pattern set THEME [--all | --hosts a,b] [--no-wallpaper] [-q]
+  pattern set THEME [--all | --hosts a,b] [--no-wallpaper] [--skip a,b] [-q]
+                                  --skip leaves reload steps out this once: wallpaper, hyprland,
+                                  waybar, dunst, kitty, eww, vivaldi, commands, background
   pattern random [--all]          any theme but the active one
   pattern home [--all]            back to this machine's own theme (config: home); with --all
                                   every machine goes back to its own
@@ -163,6 +165,7 @@ class Theme:
         self.c = c
         self.term = self._term(data.get("term", {}))
         self.wall = data.get("wallpaper", {})
+        self.vivaldi = dict(data.get("vivaldi", {}))  # font / radius for this theme, over [vivaldi] in config
 
     def _term(self, given: dict) -> list[str]:
         c = self.c
@@ -532,6 +535,7 @@ def out_json(theme: Theme) -> str:
         "id": theme.id, "name": theme.name, "blurb": theme.blurb, "light": theme.light,
         "colors": theme.c, "term": theme.term,
         "aliases": {a: theme.c[t] for a, t in ALIASES.items()},
+        **({"vivaldi": theme.vivaldi} if theme.vivaldi else {}),
     }, indent=2) + "\n"
 
 
@@ -770,7 +774,9 @@ DEFAULT_RELOAD = [
 ]
 
 
-def apply(theme: Theme, wallpaper: bool = True, quiet: bool = False) -> list[str]:
+def apply(theme: Theme, wallpaper: bool = True, quiet: bool = False, skip: set[str] | None = None) -> list[str]:
+    """skip: steps to leave out this time, on top of [reload] skip (wallpaper, hyprland, waybar, dunst,
+    kitty, eww, vivaldi, commands, background). Files are always written."""
     cfg = load_config()
     msgs: list[str] = []
     log = msgs.append
@@ -789,7 +795,10 @@ def apply(theme: Theme, wallpaper: bool = True, quiet: bool = False) -> list[str
         except Exception as e:
             log(f"template {src.name}: {e}")
 
-    if wallpaper:
+    rl = cfg.get("reload", {})
+    skip = set(rl.get("skip", [])) | set(skip or ())
+
+    if wallpaper and "wallpaper" not in skip:
         try:
             set_wallpaper(theme, cfg, env, log)
         except Exception as e:
@@ -798,33 +807,32 @@ def apply(theme: Theme, wallpaper: bool = True, quiet: bool = False) -> list[str
     STATE.mkdir(parents=True, exist_ok=True)
     write(STATE / "current", theme.id + "\n")
 
-    if env.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+    if "hyprland" not in skip and env.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
         rc, out = sh(f"hyprctl eval {shlex.quote('dofile(' + json.dumps(str(OUT / 'hyprland.lua')) + ')')}", env)
         if rc != 0 or out.strip() not in ("ok", ""):
             log(f"hyprland: {out[:160]}")
 
-    rl = cfg.get("reload", {})
     for proc, cmd in DEFAULT_RELOAD:
-        if proc not in rl.get("skip", []) and running(proc):
+        if proc not in skip and running(proc):
             rc, out = sh(cmd, env)
             if rc != 0:
                 log(f"{proc}: {out[:120]}")
-    for d in rl.get("eww", []):
+    for d in ([] if "eww" in skip else rl.get("eww", [])):
         d = exp(d)
         if sh(f"eww -c {shlex.quote(str(d))} ping", env, 3)[1].strip() == "pong":
             rc, out = sh(f"eww -c {shlex.quote(str(d))} reload", env)
             if rc != 0:
                 log(f"eww {d.parent.name}: {out[:120]}")
     vivaldi = Path(__file__).resolve().with_name("pattern-vivaldi")
-    if "vivaldi" not in rl.get("skip", []) and vivaldi.exists() and (shutil.which("vivaldi") or shutil.which("vivaldi-stable")):
+    if "vivaldi" not in skip and vivaldi.exists() and (shutil.which("vivaldi") or shutil.which("vivaldi-stable")):
         rc, out = sh(f"{shlex.quote(sys.executable)} {shlex.quote(str(vivaldi))} apply", env, 30)
         if rc != 0:
             log(f"vivaldi: {out[:120]}")
-    for cmd in rl.get("commands", []):
+    for cmd in ([] if "commands" in skip else rl.get("commands", [])):
         rc, out = sh(cmd, env, 30)
         if rc != 0:
             log(f"`{cmd[:40]}`: {out[:120]}")
-    for cmd in rl.get("background", []):
+    for cmd in ([] if "background" in skip else rl.get("background", [])):
         detach(render(cmd, theme), env)
 
     if not quiet:
@@ -1137,7 +1145,8 @@ def cmd_set(tid: str, args: list[str], each_home: bool = False) -> int:
         hosts = list(cfg.get("hosts", {}).keys())
     if "--hosts" in args and "--local" not in args:
         hosts = args[args.index("--hosts") + 1].split(",")
-    msgs = apply(theme, wallpaper="--no-wallpaper" not in args, quiet=quiet)
+    skip = set(args[args.index("--skip") + 1].split(",")) if "--skip" in args else set()
+    msgs = apply(theme, wallpaper="--no-wallpaper" not in args, quiet=quiet, skip=skip)
     if not quiet:
         print(f"{theme.name}: applied here" + (f" ({len(msgs)} warnings)" if msgs else ""))
     others = [h for h in hosts if h != cfg.get("machine")]
