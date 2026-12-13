@@ -31,6 +31,8 @@ config (~/.config/pattern/config.toml):
   keyring_check = true                     # refuse to start while the Secret Service can't hand out the key
   keyring_wake = ""                        # shell command that brings the key store up (run once if the key is missing)
   snapshots = 5                            # copies of Cookies / Login Data / Preferences kept, one per launch
+  root_shortcuts = true                    # typing a bare site name ("youtube", "github.com") always completes to its
+                                           # front page, never to a deep link you once landed on (sign-in redirects)
 
   A theme file can override font and radius for itself with its own [vivaldi] table.
 
@@ -45,12 +47,14 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -89,7 +93,7 @@ def settings() -> dict:
     return {"font": str(v.get("font", "")), "radius": int(v.get("radius", 6)), "flags": list(v.get("flags", [])),
             "live": bool(v.get("live", False)), "prefs": dict(v.get("prefs", {})),
             "keyring_check": bool(v.get("keyring_check", True)), "keyring_wake": str(v.get("keyring_wake", "")),
-            "snapshots": int(v.get("snapshots", 5))}
+            "snapshots": int(v.get("snapshots", 5)), "root_shortcuts": bool(v.get("root_shortcuts", True))}
 
 
 # ───────────────────────────── colours ─────────────────────────────
@@ -593,6 +597,52 @@ def snapshot_profile(keep: int) -> None:
         print(f"pattern-vivaldi: snapshot skipped: {e}", file=sys.stderr)
 
 
+def root_shortcuts() -> int:
+    """Point bare-site-name shortcuts at the site's front page. Chromium's Shortcuts table remembers
+    "typed youtube → ended up on X" and inline-completes X forever after, so one sign-in redirect turns
+    `youtube` into youtube.com/signin?.... Only while Vivaldi is closed: it keeps the table in memory and
+    writes rows back. Returns the number of rows changed."""
+    changed = 0
+    for prof in profiles():
+        db = prof / "Shortcuts"
+        if not db.is_file():
+            continue
+        try:
+            con = sqlite3.connect(db, timeout=2)
+            with con:
+                rows = con.execute("SELECT id, text, url, last_access_time, number_of_hits FROM omni_box_shortcuts").fetchall()
+                keep: dict[tuple[str, str], str] = {}  # (text, root url) -> id of the row that stays
+                junk = []
+                for rid, text, url, _, _ in rows:
+                    u = urlsplit(url or "")
+                    if u.scheme in ("http", "https") and u.hostname and u.path in ("", "/") and not u.query and not u.fragment:
+                        keep.setdefault(((text or "").strip().lower(), f"{u.scheme}://{u.hostname}/"), rid)
+                for rid, text, url, at, hits in rows:
+                    t = (text or "").strip().lower()
+                    u = urlsplit(url or "")
+                    host = u.hostname or ""
+                    if (u.scheme not in ("http", "https") or len(t) < 2 or any(c in t for c in "/?# ")
+                            or not (host.startswith(t) or host.removeprefix("www.").startswith(t))
+                            or (u.path in ("", "/") and not u.query and not u.fragment)):
+                        continue
+                    root = f"{u.scheme}://{host}/"
+                    other = keep.get((t, root))
+                    if other:  # a front-page row already exists: fold this one into it
+                        con.execute("UPDATE omni_box_shortcuts SET number_of_hits = number_of_hits + ?, "
+                                    "last_access_time = MAX(last_access_time, ?) WHERE id = ?", (hits, at, other))
+                        junk.append(rid)
+                    else:
+                        con.execute("UPDATE omni_box_shortcuts SET url = ?, fill_into_edit = ?, contents = ? WHERE id = ?",
+                                    (root, root, host.removeprefix("www."), rid))
+                        keep[(t, root)] = rid
+                    changed += 1
+                con.executemany("DELETE FROM omni_box_shortcuts WHERE id = ?", [(r,) for r in junk])
+            con.close()
+        except sqlite3.Error as e:
+            print(f"pattern-vivaldi: shortcut clean-up skipped ({prof.name}): {e}", file=sys.stderr)
+    return changed
+
+
 # ───────────────────────────── commands ─────────────────────────────
 
 def cmd_launch(args: list[str]) -> int:
@@ -605,6 +655,8 @@ def cmd_launch(args: list[str]) -> int:
     if not keyring_guard(s):
         return 1
     snapshot_profile(s["snapshots"])
+    if s["root_shortcuts"]:
+        root_shortcuts()
     p = palette()
     write_css(p, s)
     seed_profiles(p, s)

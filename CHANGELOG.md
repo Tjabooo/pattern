@@ -4,6 +4,8 @@ All notable changes to this project are listed here ([Keep a Changelog](https://
 
 ## [Unreleased]
 
+- `pattern-vivaldi launch` points bare-site-name address bar shortcuts at the front page (`youtube` →
+  youtube.com, not a sign-in redirect you once landed on). `root_shortcuts = false` turns it off.
 - `pattern set --skip a,b`: leave reload steps out for one switch (wallpaper, hyprland, waybar, dunst,
   kitty, eww, vivaldi, commands, background). Used by other desktops that own some of those, like orchard.
 - A theme file's `[vivaldi]` table (`font`, `radius`) overrides the config for that theme (in `palette.json`).

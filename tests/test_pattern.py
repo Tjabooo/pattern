@@ -96,6 +96,36 @@ class Vivaldi(unittest.TestCase):
             self.assertEqual(out["tabs"], {"x": 1, "activation": {"on_close": 2}, "cycle_by_recent_order": False})
             self.assertEqual(out["themes"]["current"], V.THEME_ID)
 
+    def test_root_shortcuts(self):
+        import sqlite3, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            V.VIV = Path(d)
+            prof = Path(d) / "Default"
+            prof.mkdir()
+            (prof / "Preferences").write_text("{}")
+            con = sqlite3.connect(prof / "Shortcuts")
+            con.execute("CREATE TABLE omni_box_shortcuts(id VARCHAR PRIMARY KEY,text VARCHAR,fill_into_edit VARCHAR,"
+                        "url VARCHAR,document_type INTEGER,contents VARCHAR,contents_class VARCHAR,description VARCHAR,"
+                        "description_class VARCHAR,transition INTEGER,type INTEGER,keyword VARCHAR,"
+                        "last_access_time INTEGER,number_of_hits INTEGER)")
+            rows = [("a", "youtube", "https://www.youtube.com/signin?next=%2F", 5, 1),
+                    ("b", "youtube", "https://www.youtube.com/?authuser=1", 9, 2),
+                    ("c", "github.com/ivall", "https://github.com/ivall/xcl", 1, 1),
+                    ("d", "github", "https://github.com/", 1, 3),
+                    ("e", "gith", "https://github.com/login", 7, 1),
+                    ("f", "cats", "https://www.google.com/search?q=cats", 1, 1)]
+            con.executemany("INSERT INTO omni_box_shortcuts(id,text,fill_into_edit,url,last_access_time,number_of_hits)"
+                            " VALUES (?,?,?,?,?,?)", [(i, t, u, u, a, h) for i, t, u, a, h in rows])
+            con.commit()
+            self.assertEqual(V.root_shortcuts(), 3)
+            got = {r[0]: r[1:] for r in con.execute("SELECT id, url, number_of_hits, last_access_time FROM omni_box_shortcuts")}
+            self.assertEqual(got["a"], ("https://www.youtube.com/", 3, 9))  # the two youtube rows fold into one
+            self.assertNotIn("b", got)
+            self.assertEqual(got["c"][0], "https://github.com/ivall/xcl")   # typed a path: left alone
+            self.assertEqual(got["e"][0], "https://github.com/")
+            self.assertEqual(got["f"][0], "https://www.google.com/search?q=cats")
+            self.assertEqual(V.root_shortcuts(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
