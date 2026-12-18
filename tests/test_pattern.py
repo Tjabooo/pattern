@@ -126,6 +126,31 @@ class Vivaldi(unittest.TestCase):
             self.assertEqual(got["f"][0], "https://www.google.com/search?q=cats")
             self.assertEqual(V.root_shortcuts(), 0)
 
+    def test_unstick_fullscreen(self):
+        import tempfile
+        on = (b'"fullScreen":true,"visibleUI":{"bookmarksBar":false,"addressBar":false,"mailBar":false,'
+              b'"panelToggle":false,"tabs":false,"statusBar":"overlay"}')
+        off = (b'"fullScreen":false,"visibleUI":{"bookmarksBar":false,"addressBar":true,"mailBar":true,'
+               b'"panelToggle":false,"tabs":true,"statusBar":"on"}')
+        with tempfile.TemporaryDirectory() as d:
+            V.VIV = Path(d)
+            prof = Path(d) / "Default"
+            (prof / "Sessions").mkdir(parents=True)
+            (prof / "Preferences").write_text("{}")
+            a = b"SNSS\x03\x00{" + on + b"}\x00\x01{" + off + b"}\x00\x02{" + on + b"}"
+            (prof / "Sessions" / "Session_1").write_bytes(a)
+            (prof / "Sessions" / "Session_2").write_bytes(b"SNSS{" + on + b"}")
+            self.assertEqual(V.unstick_fullscreen(), 3)
+            got = (prof / "Sessions" / "Session_1").read_bytes()
+            self.assertEqual(len(got), len(a))                      # same length: the binary framing stays valid
+            self.assertNotIn(b'"fullScreen":true', got)
+            self.assertIn(b'"bookmarksBar":false,"addressBar":true', got)  # took the window's own normal layout
+            j = __import__("json").loads(got[got.index(b"\x02{") + 1:].decode())
+            self.assertTrue(j["visibleUI"]["addressBar"])
+            got2 = (prof / "Sessions" / "Session_2").read_bytes()
+            self.assertIn(b'"bookmarksBar":true,"addressBar":true', got2)  # no normal record: the default
+            self.assertEqual(V.unstick_fullscreen(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

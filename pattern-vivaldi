@@ -45,6 +45,7 @@ import base64
 import fcntl
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -93,7 +94,8 @@ def settings() -> dict:
     return {"font": str(v.get("font", "")), "radius": int(v.get("radius", 6)), "flags": list(v.get("flags", [])),
             "live": bool(v.get("live", False)), "prefs": dict(v.get("prefs", {})),
             "keyring_check": bool(v.get("keyring_check", True)), "keyring_wake": str(v.get("keyring_wake", "")),
-            "snapshots": int(v.get("snapshots", 5)), "root_shortcuts": bool(v.get("root_shortcuts", True))}
+            "snapshots": int(v.get("snapshots", 5)), "root_shortcuts": bool(v.get("root_shortcuts", True)),
+            "unstick_fullscreen": bool(v.get("unstick_fullscreen", True))}
 
 
 # ───────────────────────────── colours ─────────────────────────────
@@ -643,6 +645,53 @@ def root_shortcuts() -> int:
     return changed
 
 
+FS_ON = re.compile(rb'"fullScreen":true,"visibleUI":\{[^{}]*\}')
+FS_OFF = re.compile(rb'"fullScreen":false,"visibleUI":\{[^{}]*\}')
+FS_DEFAULT = (b'"fullScreen":false,"visibleUI":{"bookmarksBar":true,"addressBar":true,"mailBar":true,'
+              b'"panelToggle":false,"tabs":true,"statusBar":"on"}')
+
+
+def unstick_fullscreen() -> int:
+    """Leave Vivaldi's fullscreen layout behind. Quit while fullscreen (F11, a video) and Vivaldi's next start
+    restores the fullscreen UI (no address bar, no tabs) into a window the compositor never made fullscreen,
+    and it stays like that until F11 is pressed twice. Rewrites those window records in the session files to
+    the last normal layout, at the same byte length so the binary session format stays valid. Only while
+    Vivaldi is closed. Returns the number of records changed."""
+    changed = 0
+    for prof in profiles():
+        for f in sorted((prof / "Sessions").glob("Session_*")):
+            try:
+                data = f.read_bytes()
+            except OSError:
+                continue
+            if not FS_ON.search(data):
+                continue
+            normal = FS_OFF.findall(data)
+            good = normal[-1] if normal else FS_DEFAULT
+            n = 0
+
+            def fix(m: re.Match) -> bytes:
+                nonlocal n
+                if len(good) > len(m[0]):
+                    return m[0]
+                n += 1  # JSON allows the padding whitespace after the opening brace
+                return good.replace(b'"visibleUI":{', b'"visibleUI":{' + b" " * (len(m[0]) - len(good)), 1)
+
+            out = FS_ON.sub(fix, data)
+            if not n:
+                continue
+            tmp = f.with_name(f.name + ".pattern-tmp")
+            try:
+                tmp.write_bytes(out)
+                os.chmod(tmp, f.stat().st_mode & 0o777)
+                os.replace(tmp, f)
+                changed += n
+            except OSError as e:
+                tmp.unlink(missing_ok=True)
+                print(f"pattern-vivaldi: fullscreen reset skipped ({f.name}): {e}", file=sys.stderr)
+    return changed
+
+
 # ───────────────────────────── commands ─────────────────────────────
 
 def cmd_launch(args: list[str]) -> int:
@@ -657,6 +706,8 @@ def cmd_launch(args: list[str]) -> int:
     snapshot_profile(s["snapshots"])
     if s["root_shortcuts"]:
         root_shortcuts()
+    if s["unstick_fullscreen"]:
+        unstick_fullscreen()
     p = palette()
     write_css(p, s)
     seed_profiles(p, s)
